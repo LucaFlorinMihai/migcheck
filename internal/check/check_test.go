@@ -1,12 +1,14 @@
 package check
 
 import (
+	"maps"
 	"slices"
 	"testing"
 
 	"migcheck/internal/estimate"
 	"migcheck/internal/migration"
 	"migcheck/internal/observe"
+	"migcheck/internal/seed"
 )
 
 func TestWellSampled(t *testing.T) {
@@ -85,5 +87,19 @@ func TestNamesOutsideTx(t *testing.T) {
 		if !slices.Equal(names, tt.names) || all != tt.all {
 			t.Errorf("namesOutsideTx(%q) = %q, %t; want %q, %t", tt.sql, names, all, tt.names, tt.all)
 		}
+	}
+}
+
+// Every table that is filled gets the volumes of its own production size,
+// whether the migration touches it or not.
+func TestGeneratedRows(t *testing.T) {
+	tables := []seed.Table{{Name: "public.customers"}, {Name: "public.regions"}, {Name: "public.empty"}, {Name: "public.orders"}}
+
+	small, large := generatedRows(tables, map[string]int64{"public.regions": 40, "public.empty": 0}, 1_000_000)
+
+	wantSmall := map[string]int64{"public.customers": 250_000, "public.regions": 10, "public.empty": 0, "public.orders": 250_000}
+	wantLarge := map[string]int64{"public.customers": 1_000_000, "public.regions": 40, "public.empty": 0, "public.orders": 1_000_000}
+	if !maps.Equal(small, wantSmall) || !maps.Equal(large, wantLarge) {
+		t.Errorf("generatedRows = %v, %v; want %v, %v", small, large, wantSmall, wantLarge)
 	}
 }

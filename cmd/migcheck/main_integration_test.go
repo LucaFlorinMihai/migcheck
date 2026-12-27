@@ -24,6 +24,14 @@ func runMigration(t *testing.T, sql string, extra ...string) (code int, stdout, 
 	return code, out.String(), errOut.String()
 }
 
+// runGenerated is runMigration without the seed, so the data is generated from
+// the schema.
+func runGenerated(t *testing.T, sql string, extra ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	// An empty --seed is no seed.
+	return runMigration(t, sql, append([]string{"--seed", ""}, extra...)...)
+}
+
 // wantVerdict checks the exit code and that the report starts with status.
 func wantVerdict(t *testing.T, code int, stdout string, wantCode int, status string) {
 	t.Helper()
@@ -174,6 +182,69 @@ func TestDroppedIndexTouchesItsTable(t *testing.T) {
 
 func TestNoTouchedTables(t *testing.T) {
 	code, stdout, _ := runMigration(t, "CREATE TABLE audit (id int)", "--seed", file(t, "seed.sql", "SELECT :rows;"))
+	wantVerdict(t, code, stdout, 0, "OK")
+}
+
+func TestOKWithoutSeed(t *testing.T) {
+	code, stdout, _ := runGenerated(t, "ALTER TABLE orders ADD c int")
+	wantVerdict(t, code, stdout, 0, "OK")
+}
+
+func TestBlocksWithoutSeed(t *testing.T) {
+	code, stdout, _ := runGenerated(t, "ALTER TABLE orders ALTER id TYPE bigint", "--rows", "orders=50000000")
+	wantVerdict(t, code, stdout, 1, "BLOCKS")
+}
+
+func TestNoTouchedTablesWithoutSeed(t *testing.T) {
+	code, stdout, _ := runGenerated(t, "CREATE TABLE audit (id int)")
+	wantVerdict(t, code, stdout, 0, "OK")
+}
+
+// The migration passes on empty tables and is rejected by the generated rows,
+// which says nothing about the rows in production.
+func TestSyntheticDataMismatch(t *testing.T) {
+	tests := []struct{ name, sql, code string }{
+		{"constraint", "ALTER TABLE orders ADD CHECK (amount > 1000000)", "23514"},
+		{"data exception", "ALTER TABLE orders ALTER note TYPE int USING note::int", "22P02"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runGenerated(t, tt.sql, "--rows", "orders=100", "--rows", "customers=100")
+			wantUnmeasured(t, code, stdout, stderr, tt.code, "generated data", "--seed")
+		})
+	}
+}
+
+// The trial run is on empty tables, so no data of ours is to blame.
+func TestFailsOnEmptyTablesWithoutSeed(t *testing.T) {
+	code, stdout, _ := runGenerated(t, "INSERT INTO customers VALUES (1, NULL)")
+	wantVerdict(t, code, stdout, 1, "FAILS")
+	if !strings.Contains(stdout, "23502") {
+		t.Errorf("stdout = %q, want SQLSTATE 23502", stdout)
+	}
+}
+
+// customers is filled because orders refers to it, at its own size, and the
+// migration does not have to touch it.
+func TestParentSizeWithoutSeed(t *testing.T) {
+	code, stdout, _ := runGenerated(t, "ALTER TABLE orders ADD c int", "--rows", "orders=1000", "--rows", "customers=3")
+	wantVerdict(t, code, stdout, 0, "OK")
+
+	code, stdout, stderr := runGenerated(t, "ALTER TABLE orders ADD c int", "--rows", "customers=0")
+	wantUnmeasured(t, code, stdout, stderr, "public.orders", "public.customers", "--seed")
+}
+
+func TestUnsupportedWithoutSeed(t *testing.T) {
+	schema := file(t, "schema.sql", `
+		CREATE TYPE mood AS ENUM ('happy');
+		CREATE TABLE people (id int, m mood);
+		CREATE TABLE other (id int);`)
+
+	code, stdout, stderr := runGenerated(t, "ALTER TABLE people ADD c int", "--schema", schema)
+	wantUnmeasured(t, code, stdout, stderr, "public.people", "column m", "--seed")
+
+	// Only a table that would be filled matters.
+	code, stdout, _ = runGenerated(t, "ALTER TABLE other ADD c int", "--schema", schema, "--rows", "other=100")
 	wantVerdict(t, code, stdout, 0, "OK")
 }
 

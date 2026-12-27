@@ -35,7 +35,7 @@ const (
 	maxRows    = 1_000_000_000_000
 )
 
-const usage = `Usage: migcheck run <migration.sql> --schema <schema.sql> --seed <seed.sql> [options]
+const usage = `Usage: migcheck run <migration.sql> --schema <schema.sql> [options]
 
 Runs a Postgres migration in a throwaway container and reports whether it would
 block production.
@@ -43,6 +43,7 @@ block production.
 Options:
   --schema file     the schema before the migration (required)
   --seed file       SQL that fills the tables; :rows is the number of rows
+                    (default: data generated from the schema)
   --rows table=N    rows of a table in production, 0 or more, repeatable
                     (default 10000000)
   --tx single|none  run the file in one transaction or statement by statement
@@ -174,6 +175,10 @@ func parseArgs(args []string) (check.Config, string, error) {
 				err = pathErr
 			}
 			return none, "", fmt.Errorf("read %s: %w", f.what, err)
+		}
+		// The generator would take the place of an empty seed without a word.
+		if f.what == "--seed" && strings.TrimSpace(text) == "" {
+			return none, "", fmt.Errorf("--seed %s is empty: leave --seed out to generate data", f.path)
 		}
 		*f.text = text
 	}

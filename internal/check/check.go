@@ -20,6 +20,7 @@ import (
 	"migcheck/internal/migration"
 	"migcheck/internal/observe"
 	"migcheck/internal/pg"
+	"migcheck/internal/seed"
 )
 
 const (
@@ -36,7 +37,7 @@ const (
 
 // Config is what to check.
 type Config struct {
-	Name, Migration, Schema, Seed string           // Name for display, the rest are SQL text
+	Name, Migration, Schema, Seed string           // Name for display, the rest are SQL text; no Seed generates data
 	Rows                          map[string]int64 // "public.orders"
 	Tx                            migration.TxMode
 	MaxBlock                      time.Duration
@@ -50,9 +51,6 @@ type Config struct {
 // progress.
 func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, error) {
 	var none estimate.Result
-	if cfg.Seed == "" {
-		return none, errors.New("no seed: generating data is not supported yet, so pass --seed with SQL that inserts :rows rows")
-	}
 	if cfg.SampleLarge == 0 {
 		cfg.SampleLarge = defaultSampleLarge
 	}
@@ -92,6 +90,12 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 	if err := checkNames(cfg.Rows, tables); err != nil {
 		return none, err
 	}
+	var schema []seed.Table // only to generate data from
+	if cfg.Seed == "" {
+		if schema, err = readSchema(ctx, server.DSN(baseDB)); err != nil {
+			return none, fmt.Errorf("read the schema: %w", err)
+		}
+	}
 
 	say("trial run on empty tables")
 	state, err := serverStateAt(ctx, server)
@@ -113,9 +117,22 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 
 		small := &volume{name: "small", rows: rows.Small}
 		large := &volume{name: "large", rows: rows.Large}
+		var filled []seed.Table
+		if cfg.Seed == "" {
+			if filled, err = seed.Select(schema, touched); err != nil {
+				return none, err
+			}
+			small.generate, large.generate = generatedRows(filled, cfg.Rows, cfg.SampleLarge)
+		}
 		for _, v := range []*volume{small, large} {
-			say("seeding the %s volume: %d rows", v.name, v.rows)
-			if err := seed(ctx, server, v.name, cfg.Seed, v.rows); err != nil {
+			if cfg.Seed == "" {
+				say("generating the %s volume", v.name)
+				err = generateVolume(ctx, server, v.name, filled, v.generate)
+			} else {
+				say("seeding the %s volume: %d rows", v.name, v.rows)
+				err = seedVolume(ctx, server, v.name, cfg.Seed, v.rows)
+			}
+			if err != nil {
 				return none, err
 			}
 			if v.loaded, err = countRows(ctx, server.DSN(v.name), touched, tables); err != nil {
@@ -135,6 +152,12 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 				say("run %d of %d on the %s volume", n+1, runsPerVolume, v.name)
 				run, err := measure(ctx, server, runDB, v.name, units, state)
 				if err != nil {
+					// The trial run passed, so it is the data that the migration
+					// rejects, and ours says nothing about production.
+					if cfg.Seed == "" && rejectsData(err) {
+						return none, fmt.Errorf("the migration fails on the generated data, which may be unlike yours: "+
+							"pass --seed with SQL that fills the tables\n%w", err)
+					}
 					return failed(cfg, err)
 				}
 				v.runs = append(v.runs, run)
@@ -164,10 +187,20 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 
 // volume is one of the two amounts of data that the migration is measured at.
 type volume struct {
-	name   string           // also of its template database
-	rows   int64            // the :rows of the seed
-	loaded map[string]int64 // the rows the seed really put in the touched tables
-	runs   []observe.Run
+	name     string           // also of its template database
+	rows     int64            // the :rows of the seed
+	generate map[string]int64 // without a seed, the rows of each table to fill
+	loaded   map[string]int64 // the rows really put in the touched tables
+	runs     []observe.Run
+}
+
+// prodRows returns the rows of a table in production and whether they are
+// assumed because given does not have them.
+func prodRows(given map[string]int64, table string) (rows int64, assumed bool) {
+	if rows, ok := given[table]; ok {
+		return rows, false
+	}
+	return defaultProdRows, true
 }
 
 // plan returns the production sizes of the touched tables and the numbers of
@@ -177,11 +210,8 @@ func plan(touched []string, given map[string]int64, sampleLarge int64) (map[stri
 	sizes := map[string]estimate.Sizes{}
 	var largest int64
 	for _, table := range touched {
-		prod, ok := given[table]
-		if !ok {
-			prod = defaultProdRows
-		}
-		sizes[table] = estimate.Sizes{Prod: prod, Assumed: !ok}
+		prod, assumed := prodRows(given, table)
+		sizes[table] = estimate.Sizes{Prod: prod, Assumed: assumed}
 		largest = max(largest, prod)
 	}
 	if len(touched) == 0 {
@@ -190,18 +220,61 @@ func plan(touched []string, given map[string]int64, sampleLarge int64) (map[stri
 	return sizes, estimate.SampleSizes(largest, sampleLarge)
 }
 
-// seed creates the template database db with rows rows of data.
-func seed(ctx context.Context, server *pg.Server, db, sql string, rows int64) error {
+// generatedRows returns the rows to generate in each of tables at the two
+// volumes. Each table has the volumes of its own production size.
+func generatedRows(tables []seed.Table, given map[string]int64, sampleLarge int64) (small, large map[string]int64) {
+	small, large = map[string]int64{}, map[string]int64{}
+	for _, table := range tables {
+		prod, _ := prodRows(given, table.Name)
+		sizes := estimate.SampleSizes(prod, sampleLarge)
+		small[table.Name], large[table.Name] = sizes.Small, sizes.Large
+	}
+	return small, large
+}
+
+// seedVolume creates the template database db with the seed run for rows rows.
+func seedVolume(ctx context.Context, server *pg.Server, db, sql string, rows int64) error {
 	if err := server.CreateDB(ctx, db, baseDB); err != nil {
 		return err
 	}
 	if err := server.Psql(ctx, db, sql, map[string]string{"rows": strconv.FormatInt(rows, 10)}); err != nil {
 		return fmt.Errorf("seed: %w", err)
 	}
+	return vacuum(ctx, server, db)
+}
+
+// generateVolume creates the template database db with generated data.
+func generateVolume(ctx context.Context, server *pg.Server, db string, tables []seed.Table, rows map[string]int64) error {
+	if err := server.CreateDB(ctx, db, baseDB); err != nil {
+		return err
+	}
+	conn, err := pgx.Connect(ctx, server.DSN(db))
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	if err := seed.Fill(ctx, conn, tables, rows); err != nil {
+		return err
+	}
+	return vacuum(ctx, server, db)
+}
+
+func vacuum(ctx context.Context, server *pg.Server, db string) error {
 	if err := server.Psql(ctx, db, "VACUUM ANALYZE;", nil); err != nil {
 		return fmt.Errorf("vacuum: %w", err)
 	}
 	return nil
+}
+
+// readSchema reads the tables of the database at dsn. It closes its connection,
+// because a database with one cannot be used as a template.
+func readSchema(ctx context.Context, dsn string) ([]seed.Table, error) {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	return seed.ReadSchema(ctx, conn)
 }
 
 // setLoaded sets the small and large sizes of each table to the rows that were
@@ -386,6 +459,15 @@ func measure(ctx context.Context, server *pg.Server, db, template string, units 
 		return none, err
 	}
 	return run, nil
+}
+
+// rejectsData reports whether a migration failed because of the values in the
+// tables: a data exception (class 22) or a broken constraint (class 23).
+func rejectsData(err error) bool {
+	var failure *observe.MigrationError
+	var pgErr *pgconn.PgError
+	return errors.As(err, &failure) && errors.As(failure, &pgErr) &&
+		(strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23"))
 }
 
 // failed turns the error of a measurement into a result if the migration caused

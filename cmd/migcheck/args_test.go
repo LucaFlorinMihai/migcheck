@@ -121,6 +121,9 @@ func TestParseArgsErrors(t *testing.T) {
 		{"missing migration", []string{missing, "--schema", shopSchema}, "missing.sql"},
 		{"missing schema", []string{path, "--schema", missing}, "--schema"},
 		{"missing seed", with("--seed", missing), "--seed"},
+		// The generator must not silently replace the user's file.
+		{"empty seed", with("--seed", file(t, "empty.sql", "")), "empty"},
+		{"blank seed", with("--seed", file(t, "blank.sql", "\ufeff \r\n\t\n")), "empty"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -151,7 +154,7 @@ func TestRunWithoutServer(t *testing.T) {
 		{"help", []string{"--help"}, 0, "Usage:", ""},
 		{"help of run", []string{"run", "--help"}, 0, "Usage:", ""},
 		{"bad argument", []string{"run", path}, 2, "", "--schema"},
-		{"no seed", []string{"run", path, "--schema", shopSchema}, 2, "", "--seed"},
+		{"empty seed", []string{"run", path, "--schema", shopSchema, "--seed", file(t, "empty.sql", "\n")}, 2, "", "--seed"},
 		{"down section", []string{"run", down, "--schema", shopSchema, "--seed", shopSeed}, 2, "", "down section"},
 	}
 	for _, tt := range tests {

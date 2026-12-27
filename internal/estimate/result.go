@@ -63,6 +63,8 @@ type Result struct {
 
 // Input is what Evaluate needs. All runs are of the same migration, so they have
 // the same units and statements, and there is at least one at each volume.
+// Sizes[t].Small and Sizes[t].Large must be the row counts really loaded into t
+// for the Small and Large runs, because the slope of a model depends on them.
 type Input struct {
 	Migration    string
 	Small, Large []observe.Run
@@ -75,8 +77,9 @@ type Input struct {
 func Evaluate(in Input) Result {
 	result := Result{Migration: in.Migration, Status: StatusOK, MaxBlock: in.MaxBlock}
 	unsized := map[string]bool{}
+	locked := map[string]bool{} // by the statements evaluated so far
 	for u, unit := range in.Large[0].Units {
-		reports := evaluateUnit(in, u, unsized)
+		reports := evaluateUnit(in, u, locked, unsized)
 		if unit.Tx {
 			holdUntilCommit(reports)
 		}
@@ -97,10 +100,10 @@ func Evaluate(in Input) Result {
 }
 
 // evaluateUnit reports on the statements of unit u, each on its own. It adds to
-// unsized the locked tables that have no size.
-func evaluateUnit(in Input, u int, unsized map[string]bool) []StatementReport {
+// locked the tables that they lock, and to unsized those of them that have no
+// size.
+func evaluateUnit(in Input, u int, locked, unsized map[string]bool) []StatementReport {
 	unit := in.Large[0].Units[u]
-	locked := map[string]bool{} // by this statement and the ones before it
 	var reports []StatementReport
 	for i, first := range unit.Statements {
 		small, large := measured(in.Small, u, i), measured(in.Large, u, i)
@@ -194,31 +197,33 @@ func heldTimes(statements []observe.Statement, key observe.Lock) []time.Duration
 }
 
 // candidates returns the tables that sql may work on: the ones it newly locks
-// and the ones it names. A name without a schema matches the locked tables with
-// that name. A statement may work on any locked table if it names nothing, or if
-// it newly locks nothing and none of its names is a known table: they can be of
-// indexes, views or tables that the migration creates.
+// and the tracked ones it names, where a name without a schema matches the
+// locked tables with that name. If it names nothing, or one of its names matches
+// no tracked table, it may also work on any table locked so far: the name can be
+// of an index, a view or a table that the migration created from one of them.
 func candidates(sql string, newly []string, locked map[string]bool, sizes map[string]Sizes) []string {
 	// The SQL was parsed before it ran. On an error there are no names, which
-	// leaves every locked table.
+	// adds every locked table.
 	names, _ := migration.TableNames(sql)
-	var named []string
+	tables := slices.Clone(newly)
+	unknown := len(names) == 0
 	for _, name := range names {
+		matched := len(tables)
 		if strings.Contains(name, ".") {
 			if _, sized := sizes[name]; sized || locked[name] {
-				named = append(named, name)
+				tables = append(tables, name)
 			}
-			continue
-		}
-		for table := range locked {
-			if _, relation, _ := strings.Cut(table, "."); relation == name {
-				named = append(named, table)
+		} else {
+			for table := range locked {
+				if _, relation, _ := strings.Cut(table, "."); relation == name {
+					tables = append(tables, table)
+				}
 			}
 		}
+		unknown = unknown || len(tables) == matched
 	}
-	tables := slices.Concat(newly, named)
-	if len(names) == 0 || len(tables) == 0 {
-		return slices.Collect(maps.Keys(locked)) // includes newly
+	if unknown {
+		tables = slices.AppendSeq(tables, maps.Keys(locked))
 	}
 	return tables
 }

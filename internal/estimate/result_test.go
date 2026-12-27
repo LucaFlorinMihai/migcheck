@@ -200,3 +200,62 @@ func TestIndexOnlyStatement(t *testing.T) {
 		t.Errorf("REINDEX = %+v, want 80s scaled by orders", s)
 	}
 }
+
+// wantScaledByOrders checks the last statement of a migration that fills or
+// reads a table it created, which observe does not track, after reading orders.
+func wantScaledByOrders(t *testing.T, r Result, estimate time.Duration) {
+	t.Helper()
+	s := r.Statements[len(r.Statements)-1]
+	if s.SizeTable != orders || s.Estimate != estimate {
+		t.Errorf("statement = %+v, want %v scaled by orders", s, estimate)
+	}
+	if r.Status != StatusBlocks {
+		t.Errorf("Status = %s, want BLOCKS", r.Status)
+	}
+}
+
+var ordersAndCustomers = map[string]Sizes{orders: big, customers: SampleSizes(200_000, 1_000_000)}
+
+// copyThenReference returns the statements that copy orders into a new table and
+// add a foreign key from it to customers, the second one taking d.
+func copyThenReference(d time.Duration) (create, alter observe.Statement) {
+	return stmt("CREATE TABLE orders_new AS SELECT * FROM public.orders", time.Millisecond, lock(orders, "AccessShareLock")),
+		stmt("ALTER TABLE orders_new ADD FOREIGN KEY (customer_id) REFERENCES customers", d, lock(customers, "ShareRowExclusiveLock"))
+}
+
+func TestCreatedTableWithForeignKey(t *testing.T) {
+	migration := func(d time.Duration) []observe.Run {
+		create, alter := copyThenReference(d)
+		return runs(true, create, alter)
+	}
+	r := evaluate(migration(50*time.Millisecond), migration(200*time.Millisecond), ordersAndCustomers)
+
+	wantScaledByOrders(t, r, 10*time.Second)
+}
+
+func TestCreatedTableInEarlierTransaction(t *testing.T) {
+	migration := func(d time.Duration) []observe.Run {
+		create, alter := copyThenReference(d)
+		run := observe.Run{Units: []observe.Unit{
+			{Tx: true, Statements: []observe.Statement{create}},
+			{Tx: true, Statements: []observe.Statement{alter}},
+		}}
+		return []observe.Run{run, run, run}
+	}
+	r := evaluate(migration(50*time.Millisecond), migration(200*time.Millisecond), ordersAndCustomers)
+
+	wantScaledByOrders(t, r, 10*time.Second)
+}
+
+func TestUpdateFromTemporaryTable(t *testing.T) {
+	migration := func(d time.Duration) []observe.Run {
+		return runs(true,
+			stmt("CREATE TEMP TABLE totals AS SELECT customer_id, sum(amount) AS total FROM orders GROUP BY 1",
+				time.Millisecond, lock(orders, "AccessShareLock")),
+			stmt("UPDATE customers SET total = totals.total FROM totals WHERE totals.customer_id = customers.id",
+				d, lock(customers, "RowExclusiveLock"), lock(customers, observe.RowLocks)))
+	}
+	r := evaluate(migration(100*time.Millisecond), migration(400*time.Millisecond), ordersAndCustomers)
+
+	wantScaledByOrders(t, r, 20*time.Second)
+}

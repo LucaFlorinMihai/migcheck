@@ -1,0 +1,12 @@
+OK  008_index.sql
+
+  CREATE INDEX CONCURRENTLY events_at ON audit.events (at)
+  Lock:      SHARE UPDATE EXCLUSIVE on audit.events (blocks neither reads nor writes)
+  Rewrite:   no
+  Measured:  200ms at 250k rows, 800ms at 1M rows (grows with table size)
+  Estimate:  ~4m10s at 312.5M rows
+
+  Warning: table audit.events has no primary key, so it gets no traffic
+  Warning: Locks shorter than 10ms may be missed
+
+  Estimates come from synthetic data on this machine, not production.

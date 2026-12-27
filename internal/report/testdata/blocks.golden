@@ -1,0 +1,11 @@
+BLOCKS  004_add_status.sql
+
+  ALTER TABLE orders ALTER COLUMN id TYPE bigint
+  Lock:      ACCESS EXCLUSIVE on orders (blocks reads and writes)
+  Rewrite:   yes
+  Measured:  400ms at 250k rows, 1.6s at 1M rows (grows with table size)
+  Estimate:  ~80s at 50M rows
+
+  Delayed:   312 of 400 queries at 1M rows
+
+  Estimates come from synthetic data on this machine, not production.

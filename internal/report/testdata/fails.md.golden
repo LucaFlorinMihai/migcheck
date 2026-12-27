@@ -1,0 +1,13 @@
+## FAILS `005_add_index.sql`
+
+```sql
+CREATE INDEX CONCURRENTLY orders_note ON orders (note)
+```
+
+Error:
+
+```
+ERROR: CREATE INDEX CONCURRENTLY cannot run inside a transaction block (SQLSTATE 25001)
+```
+
+Hint: try --tx none

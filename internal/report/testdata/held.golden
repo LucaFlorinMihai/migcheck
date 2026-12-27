@@ -1,0 +1,15 @@
+BLOCKS  006_status_index.sql
+
+  ALTER TABLE orders ADD COLUMN status text
+  Lock:      ACCESS EXCLUSIVE on orders (blocks reads and writes), held until commit, ~80s
+  Rewrite:   no
+  Measured:  3ms at 250k rows, 3ms at 1M rows (does not grow with table size)
+  Estimate:  ~3ms at 50M rows
+
+  CREATE INDEX orders_status ON orders (status)
+  Lock:      SHARE on orders (blocks writes)
+  Rewrite:   no
+  Measured:  400ms at 250k rows, 1.6s at 1M rows (grows with table size)
+  Estimate:  ~80s at 50M rows
+
+  Estimates come from synthetic data on this machine, not production.

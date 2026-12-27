@@ -1,0 +1,15 @@
+OK  007_validate.sql
+
+  ALTER TABLE orders VALIDATE CONSTRAINT orders_customer_fk
+  Lock:      SHARE UPDATE EXCLUSIVE on orders (blocks neither reads nor writes)
+  Rewrite:   no
+  Measured:  100ms at 250k rows, 400ms at 1M rows (grows with table size)
+  Estimate:  ~4s at 10M rows (assumed, set --rows orders=N)
+
+  ANALYZE orders
+  Lock:      none new
+  Rewrite:   no
+  Measured:  20ms at 250k rows, 20ms at 1M rows (does not grow with table size)
+  Estimate:  ~20ms at 10M rows (assumed, set --rows orders=N)
+
+  Estimates come from synthetic data on this machine, not production.

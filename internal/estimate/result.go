@@ -59,6 +59,7 @@ type Result struct {
 	FailedSQL  string
 	FailedCode string // SQLSTATE
 	Error      string
+	Hint       string // what to try about Error, if anything
 }
 
 // Input is what Evaluate needs. All runs are of the same migration, so they have

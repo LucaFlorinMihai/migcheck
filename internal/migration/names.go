@@ -65,3 +65,34 @@ func walk(message protoreflect.Message, visit func(protoreflect.ProtoMessage)) {
 		return true
 	})
 }
+
+// ChangedTable returns the table that sql changes rows of if it is an UPDATE,
+// DELETE or MERGE, quoted and schema-qualified only if the SQL is. It returns ""
+// for other statements.
+func ChangedTable(sql string) (string, error) {
+	statements, err := split(sql)
+	if err != nil || len(statements) != 1 {
+		return "", err
+	}
+	node := statements[0].node
+	var relation *pg_query.RangeVar
+	switch {
+	case node.GetUpdateStmt() != nil:
+		relation = node.GetUpdateStmt().Relation
+	case node.GetDeleteStmt() != nil:
+		relation = node.GetDeleteStmt().Relation
+	case node.GetMergeStmt() != nil:
+		relation = node.GetMergeStmt().Relation
+	default:
+		return "", nil
+	}
+	name := quote(relation.Relname)
+	if relation.Schemaname != "" {
+		name = quote(relation.Schemaname) + "." + name
+	}
+	return name, nil
+}
+
+func quote(identifier string) string {
+	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
+}

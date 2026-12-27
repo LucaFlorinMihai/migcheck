@@ -14,7 +14,15 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const dateDays = 36525 // dates stay between 2000 and 2099
+// Dates and times cover the ten years before 2026, so that a migration that
+// filters on them finds its share of the rows. Row g is g times the step back
+// from 2026, around the ten years. A step has no factor in common with the
+// span, so values do not repeat before the span is used up, and it is near the
+// golden ratio of it, so that even a few rows are spread evenly.
+const (
+	spanDays, stepDays       = 3653, 2257
+	spanSeconds, stepSeconds = spanDays * 86400, 195063397
+)
 
 var typeModifier = regexp.MustCompile(`\([^)]*\)`)
 
@@ -371,15 +379,23 @@ func expression(c Column, row string) (value string, distinct int64, ok bool) {
 	case "uuid":
 		return fmt.Sprintf("pg_catalog.md5(%s::text)::uuid", row), unlimited, true
 	case "date":
-		return fmt.Sprintf("(date '2000-01-01' + (%s %% %d)::integer)", row, dateDays), dateDays, true
+		return fmt.Sprintf("(date '2026-01-01' - (1 + %s)::integer)", spread(row, spanDays, stepDays)), spanDays, true
 	case "timestamp without time zone":
-		return fmt.Sprintf("(timestamp '2000-01-01 00:00:00' + %s * interval '1 second')", row), unlimited, true
+		return fmt.Sprintf("(timestamp '2026-01-01 00:00:00' - %s * interval '1 second')",
+			spread(row, spanSeconds, stepSeconds)), spanSeconds, true
 	case "timestamp with time zone":
-		return fmt.Sprintf("(timestamptz '2000-01-01 00:00:00+00' + %s * interval '1 second')", row), unlimited, true
+		return fmt.Sprintf("(timestamptz '2026-01-01 00:00:00+00' - %s * interval '1 second')",
+			spread(row, spanSeconds, stepSeconds)), spanSeconds, true
 	case "json", "jsonb":
 		return fmt.Sprintf("pg_catalog.json_build_object('id', %s)::%s", row, kind), unlimited, true
 	case "bytea":
 		return fmt.Sprintf("pg_catalog.decode(pg_catalog.md5(%s::text), 'hex')", row), unlimited, true
 	}
 	return "", 0, false
+}
+
+// spread returns the expression (row * step) % span, which does not overflow a
+// bigint.
+func spread(row string, span, step int64) string {
+	return fmt.Sprintf("((%s %% %d) * %d %% %d)", row, span, step, span)
 }

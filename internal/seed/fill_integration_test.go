@@ -371,3 +371,32 @@ func TestUnsupported(t *testing.T) {
 		})
 	}
 }
+
+// A migration that filters on a date must find its share of the rows at every
+// volume, so dates and times cover the ten years before 2026 evenly.
+func TestDatesSpread(t *testing.T) {
+	for _, rows := range []int64{100, 1000, 250_000} {
+		conn := database(t, "CREATE TABLE t (at timestamptz PRIMARY KEY, plain timestamp, day date)")
+		mustGenerate(t, conn, map[string]int64{"public.t": rows}, "public.t")
+
+		for _, column := range []string{"at", "plain", "day"} {
+			var outside, lastYear, firstYear int64
+			err := conn.QueryRow(context.Background(), fmt.Sprintf(`SELECT
+				count(*) FILTER (WHERE %[1]s < '2016-01-01' OR %[1]s >= '2026-01-02'),
+				count(*) FILTER (WHERE %[1]s >= '2025-01-01'),
+				count(*) FILTER (WHERE %[1]s < '2017-01-01') FROM t`, column)).Scan(&outside, &lastYear, &firstYear)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outside != 0 {
+				t.Errorf("%d rows, %s: %d outside 2016 to 2025", rows, column, outside)
+			}
+			for _, year := range []int64{firstYear, lastYear} {
+				if year < rows*8/100 || year > rows*12/100 {
+					t.Errorf("%d rows, %s: %d and %d in the first and last year, want about a tenth", rows, column, firstYear, lastYear)
+					break
+				}
+			}
+		}
+	}
+}

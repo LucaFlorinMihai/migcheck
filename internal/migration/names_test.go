@@ -41,3 +41,25 @@ func TestTableNamesInvalidSQL(t *testing.T) {
 		t.Error("TableNames accepted invalid SQL")
 	}
 }
+
+func TestChangedTable(t *testing.T) {
+	tests := []struct{ sql, want string }{
+		{"UPDATE orders SET a = 1", `"orders"`},
+		{`DELETE FROM "Shop"."Order ""Items""" WHERE a`, `"Shop"."Order ""Items"""`},
+		{"WITH old AS (SELECT 1) UPDATE public.Orders SET a = 1", `"public"."orders"`},
+		{"MERGE INTO orders USING items ON orders.id = items.id WHEN MATCHED THEN DELETE", `"orders"`},
+		{"INSERT INTO orders VALUES (1)", ""},
+		{"WITH gone AS (DELETE FROM orders RETURNING *) SELECT * FROM gone", ""},
+		{"ALTER TABLE orders ADD c int", ""},
+		{"DO $$ BEGIN UPDATE orders SET a = 1; END $$", ""},
+	}
+	for _, tt := range tests {
+		got, err := ChangedTable(tt.sql)
+		if err != nil {
+			t.Fatalf("ChangedTable(%q): %v", tt.sql, err)
+		}
+		if got != tt.want {
+			t.Errorf("ChangedTable(%q) = %q, want %q", tt.sql, got, tt.want)
+		}
+	}
+}

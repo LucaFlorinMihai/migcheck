@@ -133,3 +133,93 @@ func TestTableLockedOnlyWithData(t *testing.T) {
 		t.Errorf("statements = %+v, want one sized by public.customers", result.Statements)
 	}
 }
+
+// runGeneratedShop is runShop without the seed, with volumes of at most 1000 rows.
+func runGeneratedShop(t *testing.T, sql string, tx migration.TxMode, rows map[string]int64) (estimate.Result, error) {
+	t.Helper()
+	schema, err := os.ReadFile("../../testdata/shop/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Run(context.Background(), Config{
+		Name: "migration.sql", Migration: sql, Schema: string(schema),
+		Rows: rows, Tx: tx, MaxBlock: time.Second, PGVersion: "17", SampleLarge: 1000,
+	}, io.Discard)
+}
+
+const deleteCancelled = "DELETE FROM orders WHERE note = 'cancelled'"
+
+// No generated row matches, so nothing was measured and the tool must not say OK.
+func TestUnmatchedStatement(t *testing.T) {
+	tests := []struct {
+		name, sql string
+		tx        migration.TxMode
+	}{
+		{"delete", deleteCancelled, migration.TxSingle},
+		{"update outside a transaction", "UPDATE orders SET note = 'x' WHERE note = 'cancelled'", migration.TxNone},
+		{"merge", "MERGE INTO orders o USING customers c ON o.id = c.id AND o.note = 'cancelled' WHEN MATCHED THEN DELETE",
+			migration.TxSingle},
+		// The table is the one that had the name when the statement ran.
+		{"renamed table", "ALTER TABLE orders RENAME TO sales; DELETE FROM sales WHERE note = 'cancelled'", migration.TxSingle},
+		{"view", "CREATE VIEW noted AS SELECT * FROM orders; DELETE FROM noted WHERE note = 'cancelled'", migration.TxSingle},
+		{"after a statement that matches", "UPDATE orders SET note = 'x'; " + deleteCancelled, migration.TxSingle},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := runGeneratedShop(t, tt.sql, tt.tx, nil)
+			if err == nil {
+				t.Fatalf("status = %s, warnings = %q; want an error", result.Status, result.Warnings)
+			}
+			for _, part := range []string{"cancelled", "public.orders", "no generated row matched", "--seed"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error = %q, want it to contain %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+// Production is no larger than the volume measured, so the statement cannot
+// take long there.
+func TestUnmatchedStatementOfSmallTable(t *testing.T) {
+	result, err := runGeneratedShop(t, deleteCancelled, migration.TxSingle, map[string]int64{"public.orders": 1000})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Status != estimate.StatusOK || len(result.Warnings) != 1 {
+		t.Fatalf("status = %s, warnings = %q; want OK and one warning", result.Status, result.Warnings)
+	}
+	for _, part := range []string{deleteCancelled, "public.orders", "no generated row matched", "--seed"} {
+		if !strings.Contains(result.Warnings[0], part) {
+			t.Errorf("warning = %q, want it to contain %q", result.Warnings[0], part)
+		}
+	}
+}
+
+func TestMatchedStatements(t *testing.T) {
+	for _, sql := range []string{
+		// The second statement takes no lock that the first does not hold.
+		"UPDATE orders SET note = 'x'; UPDATE orders SET note = 'y' WHERE created_at > '2025-01-01'",
+		// A table of the migration's own says nothing about production.
+		"CREATE TABLE audit (id int); DELETE FROM audit",
+	} {
+		result, err := runGeneratedShop(t, sql, migration.TxSingle, nil)
+		if err != nil {
+			t.Fatalf("Run(%q): %v", sql, err)
+		}
+		if len(result.Warnings) != 0 {
+			t.Errorf("Run(%q): warnings = %q, want none", sql, result.Warnings)
+		}
+	}
+}
+
+// What the seed holds is the user's answer.
+func TestUnmatchedStatementWithSeed(t *testing.T) {
+	result, err := runShop(t, deleteCancelled, migration.TxSingle, 1000, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Errorf("warnings = %q, want none", result.Warnings)
+	}
+}

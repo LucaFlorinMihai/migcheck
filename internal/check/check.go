@@ -167,13 +167,22 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 		// The trial run can miss a lock: it samples some, and it has no rows.
 		missed := unsized(slices.Concat(small.runs, large.runs), sizes, tables)
 		if len(missed) == 0 {
-			return estimate.Evaluate(estimate.Input{
+			result := estimate.Evaluate(estimate.Input{
 				Migration: cfg.Name,
 				Small:     small.runs,
 				Large:     large.runs,
 				Sizes:     sizes,
 				MaxBlock:  cfg.MaxBlock,
-			}), nil
+			})
+			// With a seed, what a statement matches is the user's answer.
+			if cfg.Seed == "" {
+				warnings, err := checkMatched(large.runs, cfg.Rows, cfg.SampleLarge)
+				if err != nil {
+					return none, err
+				}
+				result.Warnings = append(result.Warnings, warnings...)
+			}
+			return result, nil
 		}
 		say("the migration also locks %s: measuring again", strings.Join(missed, ", "))
 		touched = append(touched, missed...)
@@ -324,6 +333,35 @@ func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[str
 	}
 	slices.Sort(missing)
 	return slices.Compact(missing)
+}
+
+// checkMatched looks for UPDATE, DELETE and MERGE statements that changed no
+// row in any run: the generated data had nothing for them, so they were not
+// measured. That is an error if the table has more than sampleLarge rows in
+// production, and a warning if not.
+func checkMatched(runs []observe.Run, given map[string]int64, sampleLarge int64) (warnings []string, err error) {
+	for u, unit := range runs[0].Units {
+		for i, s := range unit.Statements {
+			matched := slices.ContainsFunc(runs, func(r observe.Run) bool { return r.Units[u].Statements[i].Changed > 0 })
+			if matched || len(s.Targets) == 0 {
+				continue
+			}
+			var table string // the largest of the targets
+			var largest int64
+			for _, target := range s.Targets {
+				if prod, _ := prodRows(given, target); table == "" || prod > largest {
+					table, largest = target, prod
+				}
+			}
+			message := fmt.Sprintf("no generated row matched %q, so what it does to %s could not be measured: "+
+				"pass --seed with SQL that inserts matching rows", s.SQL, table)
+			if largest > sampleLarge {
+				return nil, errors.New(message)
+			}
+			warnings = append(warnings, message)
+		}
+	}
+	return warnings, nil
 }
 
 // namesOutsideTx returns the relations named by the statements that run outside

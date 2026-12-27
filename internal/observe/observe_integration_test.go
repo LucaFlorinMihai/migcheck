@@ -299,6 +299,23 @@ func TestSetTransactionFirst(t *testing.T) {
 	}
 }
 
+// SET takes no snapshot, so SET TRANSACTION may still follow it.
+func TestSetTransactionAfterSet(t *testing.T) {
+	run := migrate(t, inTx(
+		"SET lock_timeout = '5s'",
+		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"UPDATE t SET v = 'x'",
+	))
+
+	s := run.Units[0].Statements
+	if len(s) != 3 {
+		t.Fatalf("statements = %d, want 3", len(s))
+	}
+	if got := rowLocks(s[2]); !slices.Equal(got, []string{"public.t"}) {
+		t.Errorf("RowLocks on %q, want public.t", got)
+	}
+}
+
 func TestSessionSettingsPersist(t *testing.T) {
 	run := migrate(t,
 		inTx("CREATE SCHEMA s", "SET search_path = s, public"),
@@ -444,6 +461,27 @@ func TestConnectionsClosed(t *testing.T) {
 				t.Errorf("%d connections are still open", n)
 			}
 		})
+	}
+}
+
+// pgx closes a connection whose query was cancelled in the background.
+func TestCloseAfterCancel(t *testing.T) {
+	conn, err := connect(context.Background(), newDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := conn.PgConn().Exec(ctx, "SELECT pg_sleep(30)").ReadAll(); err == nil {
+		t.Fatal("the query was not cancelled")
+	}
+
+	closeConn(conn)
+
+	select {
+	case <-conn.PgConn().CleanupDone():
+	default:
+		t.Error("closeConn returned before the connection was closed")
 	}
 }
 

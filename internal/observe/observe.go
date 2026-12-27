@@ -138,6 +138,12 @@ func closeConn(conn *pgx.Conn) {
 	defer cancel()
 	// Nothing to do if it fails: the measurements are already taken.
 	_ = conn.Close(ctx)
+	// After a cancelled query pgx closes the connection in the background, and
+	// Close does not wait for it.
+	select {
+	case <-conn.PgConn().CleanupDone():
+	case <-ctx.Done():
+	}
 }
 
 // table is a table as it was before the migration, except for filenode.
@@ -207,7 +213,7 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 	// they are compared with the ones of this transaction before it changed rows.
 	var baseline map[uint32]tableState
 	for _, sql := range statements {
-		// SET changes no rows, and SET TRANSACTION must come before any query.
+		// SET changes no rows, so the baseline can wait for another statement.
 		if baseline == nil && !isSet(sql) {
 			var err error
 			if baseline, err = o.readTables(ctx); err != nil {
@@ -219,6 +225,12 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 			return unit, statementError(ctx, sql, err)
 		}
 		s := Statement{SQL: sql, Duration: duration}
+		// SET TRANSACTION must come before any query, including ours, so nothing
+		// is read after the SETs that open a transaction. They take no table locks.
+		if baseline == nil {
+			unit.Statements = append(unit.Statements, s)
+			continue
+		}
 
 		locks, err := readLocks(ctx, o.conn, o.conn.PgConn().PID())
 		if err != nil {
@@ -236,10 +248,8 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 			return unit, err
 		}
 		s.Rewritten = o.rewritten(states)
-		if baseline != nil {
-			for _, name := range o.changed(states, baseline, rowLocked) {
-				s.Locks = append(s.Locks, Lock{Table: name, Mode: RowLocks})
-			}
+		for _, name := range o.changed(states, baseline, rowLocked) {
+			s.Locks = append(s.Locks, Lock{Table: name, Mode: RowLocks})
 		}
 		unit.Statements = append(unit.Statements, s)
 	}

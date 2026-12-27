@@ -330,8 +330,8 @@ func TestDurationsAndRows(t *testing.T) {
 	for n, want := range map[int64]string{
 		500: "500", 62_500: "62.5k", 250_000: "250k", 999_999: "1M", 1_000_000: "1M", 50_000_000: "50M",
 	} {
-		if got := formatRows(n); got != want {
-			t.Errorf("formatRows(%d) = %q, want %q", n, got, want)
+		if got := FormatRows(n); got != want {
+			t.Errorf("FormatRows(%d) = %q, want %q", n, got, want)
 		}
 	}
 }

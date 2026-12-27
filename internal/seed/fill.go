@@ -73,11 +73,19 @@ func Fill(ctx context.Context, conn *pgx.Conn, tables []Table, rows map[string]i
 	return tx.Commit(ctx)
 }
 
+// RejectsRows reports whether err is Postgres rejecting rows for what is in
+// them: too many of them for a subquery or MERGE (class 21), a data exception
+// (class 22) or a broken constraint (class 23).
+func RejectsRows(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && slices.Contains([]string{"21", "22", "23"}, pgErr.Code[:min(len(pgErr.Code), 2)])
+}
+
 // insertError says that the generated rows are at fault if Postgres rejects
-// them for their values (class 22) or a constraint (class 23).
+// them.
 func insertError(t Table, err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")) {
+	if errors.As(err, &pgErr) && RejectsRows(err) {
 		return unsupported(t.Name, pgErr.ColumnName, "the generated rows are rejected: %s (SQLSTATE %s)",
 			pgErr.Message, pgErr.Code)
 	}
@@ -187,14 +195,37 @@ func (g *generator) insert(t Table) (string, error) {
 func (g *generator) checkForeignKey(t Table, fk ForeignKey) error {
 	parent := g.tables[fk.RefTable]
 	for i, name := range fk.Columns {
-		if t.column(name).Generated || parent.column(fk.RefColumns[i]).Generated {
+		child, referred := t.column(name), parent.column(fk.RefColumns[i])
+		if child.Generated || referred.Generated {
 			return unsupported(t.Name, name, "foreign keys on generated columns are not supported")
+		}
+		if !holds(child, referred) {
+			return unsupported(t.Name, name, "it is %s and refers to %s.%s, which is %s, so it may not hold the same values",
+				child.Type, fk.RefTable, referred.Name, referred.Type)
 		}
 	}
 	if g.rows[fk.RefTable] == 0 {
 		return unsupported(t.Name, fk.Columns[0], "it refers to %s, which is empty", fk.RefTable)
 	}
 	return nil
+}
+
+// holds reports whether child takes the values generated for parent unchanged.
+// Other types may round or cut them into values that parent does not have.
+func holds(child, parent Column) bool {
+	isInteger := func(c Column) bool { return c.Type == "integer" || c.Type == "bigint" }
+	isText := func(c Column) bool {
+		return slices.Contains([]string{"text", "character varying", "character"}, baseType(c))
+	}
+	switch {
+	case child.Type == parent.Type:
+		return true
+	case isInteger(child) && isInteger(parent):
+		return true // the values are row numbers, which fit both
+	}
+	// A MaxLen of 0 is no limit.
+	return isText(child) && isText(parent) &&
+		(child.MaxLen == 0 || parent.MaxLen > 0 && child.MaxLen >= parent.MaxLen)
 }
 
 // stridesOf decides which row of its parent each row of t refers to, for each

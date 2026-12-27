@@ -123,9 +123,9 @@ func details(s estimate.StatementReport, format func(string) string) []detail {
 		growth = "grows with table size"
 	}
 	measured := fmt.Sprintf("%s at %s rows, %s at %s rows (%s)",
-		formatDuration(s.Small), formatRows(s.Sizes.Small),
-		formatDuration(s.Large), formatRows(s.Sizes.Large), growth)
-	estimated := fmt.Sprintf("~%s at %s rows", formatDuration(s.Estimate), formatRows(s.Sizes.Prod))
+		formatDuration(s.Small), FormatRows(s.Sizes.Small),
+		formatDuration(s.Large), FormatRows(s.Sizes.Large), growth)
+	estimated := fmt.Sprintf("~%s at %s rows", formatDuration(s.Estimate), FormatRows(s.Sizes.Prod))
 	if s.Sizes.Assumed {
 		estimated += fmt.Sprintf(" (assumed, set %s)", format("--rows "+shortName(s.SizeTable)+"=N"))
 	}
@@ -195,7 +195,7 @@ func shortName(table string) string {
 }
 
 func delayed(l estimate.LoadReport) string {
-	s := fmt.Sprintf("%d of %d queries at %s rows", l.Delayed, l.Total, formatRows(l.Rows))
+	s := fmt.Sprintf("%d of %d queries at %s rows", l.Delayed, l.Total, FormatRows(l.Rows))
 	if l.Failed > 0 {
 		s += fmt.Sprintf(", %d failed", l.Failed)
 	}
@@ -224,8 +224,8 @@ func formatDuration(d time.Duration) string {
 	return d.Round(time.Second).String()
 }
 
-// formatRows writes a row count as "500", "62.5k" or "50M".
-func formatRows(n int64) string {
+// FormatRows writes a row count as "500", "62.5k" or "50M".
+func FormatRows(n int64) string {
 	unit, suffix := 1.0, ""
 	switch {
 	case n >= 999_950: // would round to 1000k

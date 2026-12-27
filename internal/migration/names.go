@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -66,31 +67,50 @@ func walk(message protoreflect.Message, visit func(protoreflect.ProtoMessage)) {
 	})
 }
 
-// ChangedTable returns the table that sql changes rows of if it is an UPDATE,
-// DELETE or MERGE, quoted and schema-qualified only if the SQL is. It returns ""
-// for other statements.
-func ChangedTable(sql string) (string, error) {
+// hiddenChange finds an UPDATE, DELETE or MERGE in the text of a DO block.
+var hiddenChange = regexp.MustCompile(
+	`(?i)\b(update\s+(only\s+)?("[^"]*"|[^\s;"])+(\s+(as\s+)?\w+)?\s+set|delete\s+from|merge\s+into)\b`)
+
+// DataChanges returns the tables of every UPDATE, DELETE and MERGE in sql,
+// wherever in it they are, quoted and schema-qualified only if the SQL is,
+// sorted and without duplicates. The SQL of a DO block is text, so hidden only
+// says that it seems to have one. A statement that defines a rule or a function
+// changes no rows.
+func DataChanges(sql string) (tables []string, hidden bool, err error) {
 	statements, err := split(sql)
-	if err != nil || len(statements) != 1 {
-		return "", err
+	if err != nil {
+		return nil, false, err
 	}
-	node := statements[0].node
-	var relation *pg_query.RangeVar
-	switch {
-	case node.GetUpdateStmt() != nil:
-		relation = node.GetUpdateStmt().Relation
-	case node.GetDeleteStmt() != nil:
-		relation = node.GetDeleteStmt().Relation
-	case node.GetMergeStmt() != nil:
-		relation = node.GetMergeStmt().Relation
-	default:
-		return "", nil
+	add := func(r *pg_query.RangeVar) {
+		name := quote(r.Relname)
+		if r.Schemaname != "" {
+			name = quote(r.Schemaname) + "." + name
+		}
+		tables = append(tables, name)
 	}
-	name := quote(relation.Relname)
-	if relation.Schemaname != "" {
-		name = quote(relation.Schemaname) + "." + name
+	for _, s := range statements {
+		if s.node.GetRuleStmt() != nil || s.node.GetCreateFunctionStmt() != nil {
+			continue
+		}
+		walk(s.node.ProtoReflect(), func(message protoreflect.ProtoMessage) {
+			switch n := message.(type) {
+			case *pg_query.UpdateStmt:
+				add(n.Relation)
+			case *pg_query.DeleteStmt:
+				add(n.Relation)
+			case *pg_query.MergeStmt:
+				add(n.Relation)
+			case *pg_query.DoStmt:
+				for _, arg := range n.Args {
+					if def := arg.GetDefElem(); def.GetDefname() == "as" {
+						hidden = hidden || hiddenChange.MatchString(def.GetArg().GetString_().GetSval())
+					}
+				}
+			}
+		})
 	}
-	return name, nil
+	slices.Sort(tables)
+	return slices.Compact(tables), hidden, nil
 }
 
 func quote(identifier string) string {

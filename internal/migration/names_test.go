@@ -42,24 +42,39 @@ func TestTableNamesInvalidSQL(t *testing.T) {
 	}
 }
 
-func TestChangedTable(t *testing.T) {
-	tests := []struct{ sql, want string }{
-		{"UPDATE orders SET a = 1", `"orders"`},
-		{`DELETE FROM "Shop"."Order ""Items""" WHERE a`, `"Shop"."Order ""Items"""`},
-		{"WITH old AS (SELECT 1) UPDATE public.Orders SET a = 1", `"public"."orders"`},
-		{"MERGE INTO orders USING items ON orders.id = items.id WHEN MATCHED THEN DELETE", `"orders"`},
-		{"INSERT INTO orders VALUES (1)", ""},
-		{"WITH gone AS (DELETE FROM orders RETURNING *) SELECT * FROM gone", ""},
-		{"ALTER TABLE orders ADD c int", ""},
-		{"DO $$ BEGIN UPDATE orders SET a = 1; END $$", ""},
+func TestDataChanges(t *testing.T) {
+	tests := []struct {
+		sql     string
+		targets []string
+		hidden  bool
+	}{
+		{"UPDATE orders SET a = 1", []string{`"orders"`}, false},
+		{`DELETE FROM "Shop"."Order ""Items""" WHERE a`, []string{`"Shop"."Order ""Items"""`}, false},
+		{"MERGE INTO public.Orders USING items ON true WHEN MATCHED THEN DELETE", []string{`"public"."orders"`}, false},
+		{"WITH gone AS (DELETE FROM orders RETURNING *) INSERT INTO archive SELECT * FROM gone", []string{`"orders"`}, false},
+		{"WITH a AS (UPDATE items SET n = 1) UPDATE orders SET n = 1", []string{`"items"`, `"orders"`}, false},
+		{"EXPLAIN ANALYZE DELETE FROM orders", []string{`"orders"`}, false},
+		{"INSERT INTO orders VALUES (1)", nil, false},
+		{"ALTER TABLE orders ADD c int", nil, false},
+		// Defining them changes no rows.
+		{"CREATE RULE r AS ON INSERT TO a DO ALSO UPDATE b SET n = 1", nil, false},
+		{"CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM orders; END", nil, false},
+		// A DO block hides its SQL.
+		{"DO $$ BEGIN UPDATE orders SET a = 1; END $$", nil, true},
+		{"DO $$ begin update\n ONLY \"Order Items\" i\tset a = 1; end $$", nil, true},
+		{"DO $$ BEGIN EXECUTE format('UPDATE %I SET a = 1', 'orders'); END $$", nil, true},
+		{"DO LANGUAGE plpgsql $$ BEGIN Delete\n From orders; END $$", nil, true},
+		{"DO $$ BEGIN MERGE INTO orders USING items ON true WHEN MATCHED THEN DELETE; END $$", nil, true},
+		{"DO $$ BEGIN PERFORM 1 FROM orders FOR UPDATE; ALTER TABLE orders ADD c int; END $$", nil, false},
+		{"DO $$ BEGIN INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1; END $$", nil, false},
 	}
 	for _, tt := range tests {
-		got, err := ChangedTable(tt.sql)
+		targets, hidden, err := DataChanges(tt.sql)
 		if err != nil {
-			t.Fatalf("ChangedTable(%q): %v", tt.sql, err)
+			t.Fatalf("DataChanges(%q): %v", tt.sql, err)
 		}
-		if got != tt.want {
-			t.Errorf("ChangedTable(%q) = %q, want %q", tt.sql, got, tt.want)
+		if !slices.Equal(targets, tt.targets) || hidden != tt.hidden {
+			t.Errorf("DataChanges(%q) = %q, %t; want %q, %t", tt.sql, targets, hidden, tt.targets, tt.hidden)
 		}
 	}
 }

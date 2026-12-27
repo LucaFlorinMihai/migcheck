@@ -134,76 +134,145 @@ func TestTableLockedOnlyWithData(t *testing.T) {
 	}
 }
 
-// runGeneratedShop is runShop without the seed, with volumes of at most 1000 rows.
-func runGeneratedShop(t *testing.T, sql string, tx migration.TxMode, rows map[string]int64) (estimate.Result, error) {
+// ticketSchema has the columns that the filters of the tests need.
+const ticketSchema = `
+CREATE TABLE orders (id int PRIMARY KEY, status int NOT NULL, state text NOT NULL, created_at timestamptz NOT NULL);
+CREATE TABLE archive (id int, state text);`
+
+// runGenerated checks sql against ticketSchema without a seed, with volumes of
+// at most 1000 rows. Unless rows says otherwise, the tables have 2000 rows in
+// production: more than is measured, and so near that the noise of such small
+// volumes does not turn the verdict.
+func runGenerated(t *testing.T, sql string, tx migration.TxMode, rows map[string]int64) (estimate.Result, error) {
 	t.Helper()
-	schema, err := os.ReadFile("../../testdata/shop/schema.sql")
-	if err != nil {
-		t.Fatal(err)
+	if rows == nil {
+		rows = map[string]int64{"public.orders": 2000, "public.archive": 2000}
 	}
 	return Run(context.Background(), Config{
-		Name: "migration.sql", Migration: sql, Schema: string(schema),
+		Name: "migration.sql", Migration: sql, Schema: ticketSchema,
 		Rows: rows, Tx: tx, MaxBlock: time.Second, PGVersion: "17", SampleLarge: 1000,
 	}, io.Discard)
 }
 
-const deleteCancelled = "DELETE FROM orders WHERE note = 'cancelled'"
-
-// No generated row matches, so nothing was measured and the tool must not say OK.
-func TestUnmatchedStatement(t *testing.T) {
-	tests := []struct {
-		name, sql string
-		tx        migration.TxMode
-	}{
-		{"delete", deleteCancelled, migration.TxSingle},
-		{"update outside a transaction", "UPDATE orders SET note = 'x' WHERE note = 'cancelled'", migration.TxNone},
-		{"merge", "MERGE INTO orders o USING customers c ON o.id = c.id AND o.note = 'cancelled' WHEN MATCHED THEN DELETE",
-			migration.TxSingle},
-		// The table is the one that had the name when the statement ran.
-		{"renamed table", "ALTER TABLE orders RENAME TO sales; DELETE FROM sales WHERE note = 'cancelled'", migration.TxSingle},
-		{"view", "CREATE VIEW noted AS SELECT * FROM orders; DELETE FROM noted WHERE note = 'cancelled'", migration.TxSingle},
-		{"after a statement that matches", "UPDATE orders SET note = 'x'; " + deleteCancelled, migration.TxSingle},
+// wantError checks that there is an error that contains the parts.
+func wantError(t *testing.T, result estimate.Result, err error, parts ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("status = %s, warnings = %q; want an error", result.Status, result.Warnings)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := runGeneratedShop(t, tt.sql, tt.tx, nil)
-			if err == nil {
-				t.Fatalf("status = %s, warnings = %q; want an error", result.Status, result.Warnings)
-			}
-			for _, part := range []string{"cancelled", "public.orders", "no generated row matched", "--seed"} {
-				if !strings.Contains(err.Error(), part) {
-					t.Errorf("error = %q, want it to contain %q", err, part)
-				}
-			}
-		})
-	}
-}
-
-// Production is no larger than the volume measured, so the statement cannot
-// take long there.
-func TestUnmatchedStatementOfSmallTable(t *testing.T) {
-	result, err := runGeneratedShop(t, deleteCancelled, migration.TxSingle, map[string]int64{"public.orders": 1000})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if result.Status != estimate.StatusOK || len(result.Warnings) != 1 {
-		t.Fatalf("status = %s, warnings = %q; want OK and one warning", result.Status, result.Warnings)
-	}
-	for _, part := range []string{deleteCancelled, "public.orders", "no generated row matched", "--seed"} {
-		if !strings.Contains(result.Warnings[0], part) {
-			t.Errorf("warning = %q, want it to contain %q", result.Warnings[0], part)
+	for _, part := range parts {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error = %q, want it to contain %q", err, part)
 		}
 	}
 }
 
-func TestMatchedStatements(t *testing.T) {
+// wantWarnings checks the status and that there is one warning for each of the
+// parts, in order, with that part.
+func wantWarnings(t *testing.T, result estimate.Result, err error, status estimate.Status, parts ...string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Status != status || len(result.Warnings) != len(parts) {
+		t.Fatalf("status = %s, warnings = %q; want %s and %d warnings", result.Status, result.Warnings, status, len(parts))
+	}
+	for i, part := range parts {
+		if !strings.Contains(result.Warnings[i], part) {
+			t.Errorf("warning = %q, want it to contain %q", result.Warnings[i], part)
+		}
+	}
+}
+
+const deleteCancelled = "DELETE FROM orders WHERE state = 'cancelled'"
+
+// Too few generated rows match, so little was measured and the tool must not say
+// OK.
+func TestTooFewRowsChanged(t *testing.T) {
+	tests := []struct {
+		name, sql, count string
+		tx               migration.TxMode
+	}{
+		{"one integer status", "UPDATE orders SET status = 2 WHERE status = 1", "1 of 1k", migration.TxSingle},
+		{"delete", deleteCancelled, "0 of 1k", migration.TxSingle},
+		{"delete in WITH", "WITH gone AS (DELETE FROM orders WHERE state = 'cancelled' RETURNING id, state) " +
+			"INSERT INTO archive SELECT * FROM gone", "0 of 1k", migration.TxSingle},
+		{"update in DO", "DO $$ BEGIN UPDATE orders SET state = 'x' WHERE state = 'pending'; END $$",
+			"changed no generated row", migration.TxSingle},
+		{"update outside a transaction", "UPDATE orders SET state = 'x' WHERE state = 'cancelled'", "0 of 1k", migration.TxNone},
+		{"merge", "MERGE INTO orders o USING archive a ON o.id = a.id AND o.state = 'cancelled' WHEN MATCHED THEN DELETE", "0 of 1k", migration.TxSingle},
+		// The table is the one that had the name when the statement ran.
+		{"renamed table", "ALTER TABLE orders RENAME TO sales; DELETE FROM sales WHERE state = 'cancelled'",
+			"0 of 1k", migration.TxSingle},
+		{"view", "CREATE VIEW stated AS SELECT * FROM orders; DELETE FROM stated WHERE state = 'cancelled'",
+			"0 of 1k", migration.TxSingle},
+		{"after a statement that changes all", "UPDATE orders SET state = 'x'; " + deleteCancelled, "0 of 1k", migration.TxSingle},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := runGenerated(t, tt.sql, tt.tx, nil)
+			parts := []string{tt.count, "--seed"}
+			if !strings.Contains(tt.sql, "DO $$") {
+				parts = append(parts, "public.orders")
+			}
+			wantError(t, result, err, parts...)
+		})
+	}
+}
+
+// A verdict that it blocks stands: more matching rows could only take longer.
+func TestTooFewRowsChangedButBlocks(t *testing.T) {
+	const slow = "LOCK TABLE orders; SELECT pg_sleep(1.2); "
+
+	result, err := runGenerated(t, slow+"UPDATE orders SET status = 2 WHERE status = 1", migration.TxSingle, nil)
+	wantWarnings(t, result, err, estimate.StatusBlocks, "changed 1 of 1k generated rows in public.orders")
+
+	result, err = runGenerated(t, slow+"DO $$ BEGIN "+deleteCancelled+"; END $$", migration.TxSingle, nil)
+	wantWarnings(t, result, err, estimate.StatusBlocks, "changed no generated row")
+}
+
+// Production is no larger than the volume measured, so the statement cannot
+// take long there.
+func TestTooFewRowsChangedInSmallTable(t *testing.T) {
+	small := map[string]int64{"public.orders": 1000}
+
+	result, err := runGenerated(t, "UPDATE orders SET status = 2 WHERE status = 1", migration.TxSingle, small)
+	wantWarnings(t, result, err, estimate.StatusOK, "changed 1 of 1k generated rows in public.orders")
+
+	result, err = runGenerated(t, "DO $$ BEGIN "+deleteCancelled+"; END $$", migration.TxSingle, small)
+	wantWarnings(t, result, err, estimate.StatusOK, "changed no generated row")
+}
+
+// Enough rows change to measure, but not all, or not by name.
+func TestSomeRowsChanged(t *testing.T) {
+	tests := []struct {
+		name, sql string
+		warnings  []string
+	}{
+		// About a tenth of the dates are after this.
+		{"date filter", "UPDATE orders SET state = 'x' WHERE created_at > '2024-12-01'",
+			[]string{"of 1k generated rows in public.orders; the estimate assumes production matches the same share"}},
+		{"DO", "DO $$ BEGIN UPDATE orders SET state = 'x' WHERE id <= 5; END $$",
+			[]string{"changed 5 of 1k generated rows in public.orders"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := runGenerated(t, tt.sql, migration.TxSingle, nil)
+			wantWarnings(t, result, err, estimate.StatusOK, tt.warnings...)
+		})
+	}
+}
+
+func TestNothingToSayAboutChanges(t *testing.T) {
 	for _, sql := range []string{
+		"UPDATE orders SET state = 'x'",
 		// The second statement takes no lock that the first does not hold.
-		"UPDATE orders SET note = 'x'; UPDATE orders SET note = 'y' WHERE created_at > '2025-01-01'",
+		"UPDATE orders SET state = 'x'; UPDATE orders SET state = 'y'",
+		"DO $$ BEGIN PERFORM count(*) FROM orders; ALTER TABLE orders ADD c int; END $$",
 		// A table of the migration's own says nothing about production.
 		"CREATE TABLE audit (id int); DELETE FROM audit",
 	} {
-		result, err := runGeneratedShop(t, sql, migration.TxSingle, nil)
+		result, err := runGenerated(t, sql, migration.TxSingle, nil)
 		if err != nil {
 			t.Fatalf("Run(%q): %v", sql, err)
 		}
@@ -213,13 +282,15 @@ func TestMatchedStatements(t *testing.T) {
 	}
 }
 
+// A subquery that finds more than one row depends on the rows, like a broken
+// constraint.
+func TestCardinalityViolationOnGeneratedData(t *testing.T) {
+	result, err := runGenerated(t, "UPDATE orders SET status = (SELECT status FROM orders)", migration.TxSingle, nil)
+	wantError(t, result, err, "21000", "generated data", "--seed")
+}
+
 // What the seed holds is the user's answer.
-func TestUnmatchedStatementWithSeed(t *testing.T) {
-	result, err := runShop(t, deleteCancelled, migration.TxSingle, 1000, nil)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if len(result.Warnings) != 0 {
-		t.Errorf("warnings = %q, want none", result.Warnings)
-	}
+func TestTooFewRowsChangedWithSeed(t *testing.T) {
+	result, err := runShop(t, "DELETE FROM orders WHERE note = 'cancelled'", migration.TxSingle, 1000, nil)
+	wantWarnings(t, result, err, estimate.StatusOK)
 }

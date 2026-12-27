@@ -497,3 +497,66 @@ func TestErrorClasses(t *testing.T) {
 		}
 	}
 }
+
+// Each statement is credited with the rows that it changed, whatever it looks
+// like, inside a transaction and outside.
+func TestChangedRowsPerStatement(t *testing.T) {
+	statements := []struct {
+		sql  string
+		want int64
+	}{
+		{"UPDATE t SET v = 'a' WHERE id <= 40", 40},
+		{"UPDATE t SET v = 'b' WHERE id <= 30", 30},
+		{"WITH gone AS (DELETE FROM t WHERE id <= 20 RETURNING id) SELECT count(*) FROM gone", 20},
+		// Longer than the second after which Postgres moves its counters.
+		{"DO $$ BEGIN UPDATE t SET v = 'c' WHERE id BETWEEN 101 AND 110; PERFORM pg_sleep(1.2); END $$", 10},
+		{"SELECT 1", 0},
+		{"UPDATE t SET v = 'd' WHERE id = 500", 1},
+	}
+	var sql []string
+	var apart []migration.Unit
+	for _, s := range statements {
+		sql = append(sql, s.sql)
+		apart = append(apart, outsideTx(s.sql))
+	}
+	together := migration.Unit{}
+	together.Statements = sql
+	for name, units := range map[string][]migration.Unit{
+		"in one transaction": {inTx(sql...)},
+		"outside":            {together},
+		"each on its own":    apart,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []Statement
+			for _, u := range migrate(t, units...).Units {
+				got = append(got, u.Statements...)
+			}
+			for i, s := range got {
+				if s.Changed["public.t"] != statements[i].want {
+					t.Errorf("Changed of %q = %v, want %d of public.t", s.SQL, s.Changed, statements[i].want)
+				}
+			}
+		})
+	}
+}
+
+// The targets are the tables that the names of the statement meant when it ran.
+func TestTargets(t *testing.T) {
+	run := migrate(t, inTx(
+		"ALTER TABLE t RENAME TO renamed",
+		"DELETE FROM renamed WHERE false",
+		"CREATE VIEW v AS SELECT * FROM parent",
+		"UPDATE v SET id = id",
+		"CREATE TABLE made (id int)",
+		"DELETE FROM made",
+	))
+
+	var got [][][]string
+	for _, s := range run.Units[0].Statements {
+		got = append(got, s.Targets)
+	}
+	want := [][][]string{nil, {{"public.t"}}, nil, {{"public.parent"}}, nil, nil}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Targets = %v, want %v", got, want)
+	}
+}

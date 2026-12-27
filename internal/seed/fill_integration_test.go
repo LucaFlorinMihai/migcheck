@@ -191,6 +191,26 @@ func TestForeignKeyChains(t *testing.T) {
 	noOrphans(t, conn, "folders", "tenants", "p.id = c.tenant_id")
 }
 
+// Types that differ but hold the same values.
+func TestForeignKeyTypes(t *testing.T) {
+	conn := database(t, `
+		CREATE TABLE ints (id int PRIMARY KEY);
+		CREATE TABLE bigs (id bigint PRIMARY KEY);
+		CREATE TABLE short (code varchar(10) PRIMARY KEY);
+		CREATE TABLE long (code text PRIMARY KEY);
+		CREATE TABLE t (
+			a bigint REFERENCES ints, b int REFERENCES bigs,
+			c text REFERENCES short, d varchar(20) REFERENCES short, e varchar REFERENCES long);`)
+
+	mustGenerate(t, conn, nil, "public.t")
+
+	noOrphans(t, conn, "t", "ints", "p.id = c.a")
+	noOrphans(t, conn, "t", "bigs", "p.id = c.b")
+	noOrphans(t, conn, "t", "short", "p.code = c.c")
+	noOrphans(t, conn, "t", "short", "p.code = c.d")
+	noOrphans(t, conn, "t", "long", "p.code = c.e")
+}
+
 func TestJoinTable(t *testing.T) {
 	conn := database(t, `
 		CREATE TABLE users (id int PRIMARY KEY);
@@ -340,8 +360,13 @@ func TestUnsupported(t *testing.T) {
 		{name: "generated foreign key", schema: parent +
 			"CREATE TABLE t (a int, p int GENERATED ALWAYS AS (a + 1) STORED REFERENCES p)",
 			parts: []string{"public.t", "column p"}},
-		{name: "too long for the column", schema: "CREATE TABLE p (code text PRIMARY KEY);" +
-			"CREATE TABLE t (code varchar(5) REFERENCES p)", parts: []string{"public.t"}},
+		// The child would round the values of the parent to ones that it does not have.
+		{name: "numeric referred to by bigint", schema: "CREATE TABLE p (id numeric PRIMARY KEY);" +
+			"CREATE TABLE t (p bigint REFERENCES p)", parts: []string{"public.t", "column p", "numeric", "public.p"}},
+		{name: "shorter varchar", schema: "CREATE TABLE p (code varchar(10) PRIMARY KEY);" +
+			"CREATE TABLE t (code varchar(5) REFERENCES p)", parts: []string{"public.t", "column code", "public.p"}},
+		{name: "varchar referring to text", schema: "CREATE TABLE p (code text PRIMARY KEY);" +
+			"CREATE TABLE t (code varchar(50) REFERENCES p)", parts: []string{"public.t", "column code", "public.p"}},
 		{name: "cycle", schema: `CREATE TABLE t (id int PRIMARY KEY, u int);
 			CREATE TABLE u (id int PRIMARY KEY, t int REFERENCES t);
 			ALTER TABLE t ADD FOREIGN KEY (u) REFERENCES u`,

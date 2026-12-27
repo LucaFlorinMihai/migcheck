@@ -41,11 +41,12 @@ type Statement struct {
 	// transaction did not already hold.
 	Locks     []Lock
 	Rewritten []string // tables that got a new filenode
-	// Targets and Changed are set for UPDATE, DELETE and MERGE: the tables that
-	// the statement changes rows of, which are several only through a view, and
-	// how many rows it reported.
-	Targets []string
-	Changed int64
+	// Changed is the number of rows that the statement updated or deleted in each
+	// table, however it did so. Tables without any are left out.
+	Changed map[string]int64
+	// Targets has one entry for each table that an UPDATE, DELETE or MERGE in the
+	// SQL names: the tables that it may change, which are several only for a view.
+	Targets [][]string
 }
 
 // Unit is what one migration.Unit did.
@@ -209,14 +210,14 @@ type observer struct {
 // rolled back when Migrate closes the connection.
 func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit, error) {
 	unit := Unit{Tx: true}
-	if _, _, err := o.execute(ctx, "BEGIN"); err != nil {
+	if _, err := o.execute(ctx, "BEGIN"); err != nil {
 		return unit, fmt.Errorf("begin: %w", err)
 	}
 	seen := map[lockKey]bool{}
 	rowLocked := map[uint32]bool{}
 	// The row counters can still hold the changes of an earlier transaction, so
 	// they are compared with the ones of this transaction before it changed rows.
-	var baseline map[uint32]tableState
+	var baseline, previous map[uint32]tableState
 	for _, sql := range statements {
 		// SET changes no rows, so the baseline can wait for another statement.
 		if baseline == nil && !isSet(sql) {
@@ -224,8 +225,9 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 			if baseline, err = o.readTables(ctx); err != nil {
 				return unit, err
 			}
+			previous = baseline
 		}
-		tag, duration, err := o.execute(ctx, sql)
+		duration, err := o.execute(ctx, sql)
 		if err != nil {
 			return unit, statementError(ctx, sql, err)
 		}
@@ -235,9 +237,6 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 		if baseline == nil {
 			unit.Statements = append(unit.Statements, s)
 			continue
-		}
-		if err := o.recordChanges(ctx, &s, tag); err != nil {
-			return unit, err
 		}
 
 		locks, err := readLocks(ctx, o.conn, o.conn.PgConn().PID())
@@ -256,13 +255,18 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 			return unit, err
 		}
 		s.Rewritten = o.rewritten(states)
+		s.Changed = o.changedRows(states, previous)
+		previous = states
+		if s.Targets, err = o.targets(ctx, sql); err != nil {
+			return unit, err
+		}
 		for _, name := range o.changed(states, baseline, rowLocked) {
 			s.Locks = append(s.Locks, Lock{Table: name, Mode: RowLocks})
 		}
 		unit.Statements = append(unit.Statements, s)
 	}
 
-	_, duration, err := o.execute(ctx, "COMMIT")
+	duration, err := o.execute(ctx, "COMMIT")
 	if err != nil {
 		return unit, statementError(ctx, "COMMIT", err)
 	}
@@ -277,9 +281,13 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 func (o *observer) outsideTransaction(ctx context.Context, statements []string) (Unit, error) {
 	var unit Unit
 	pid := o.conn.PgConn().PID()
+	previous, err := o.readTables(ctx)
+	if err != nil {
+		return unit, err
+	}
 	for _, sql := range statements {
 		sampler := startSampler(func() ([]lockKey, error) { return readLocks(ctx, o.monitor, pid) })
-		tag, duration, err := o.execute(ctx, sql)
+		duration, err := o.execute(ctx, sql)
 		held, sampleErr := sampler.finish()
 		if err != nil {
 			return unit, statementError(ctx, sql, err)
@@ -289,9 +297,6 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 		}
 
 		s := Statement{SQL: sql, Duration: duration}
-		if err := o.recordChanges(ctx, &s, tag); err != nil {
-			return unit, err
-		}
 		for _, k := range o.tracked(slices.Collect(maps.Keys(held))) {
 			s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode, Held: held[k]})
 		}
@@ -300,61 +305,66 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 			return unit, err
 		}
 		s.Rewritten = o.rewritten(states)
+		s.Changed = o.changedRows(states, previous)
+		previous = states
+		if s.Targets, err = o.targets(ctx, sql); err != nil {
+			return unit, err
+		}
 		unit.Statements = append(unit.Statements, s)
 	}
 	return unit, nil
 }
 
 // execute runs sql as it is, with the simple query protocol, and measures it.
-// It returns the command tag of its last result.
-func (o *observer) execute(ctx context.Context, sql string) (pgconn.CommandTag, time.Duration, error) {
+func (o *observer) execute(ctx context.Context, sql string) (time.Duration, error) {
 	start := time.Now()
-	results, err := o.conn.PgConn().Exec(ctx, sql).ReadAll()
-	duration := time.Since(start)
-	var tag pgconn.CommandTag
-	if n := len(results); n > 0 {
-		tag = results[n-1].CommandTag
-	}
-	return tag, duration, err
+	_, err := o.conn.PgConn().Exec(ctx, sql).ReadAll()
+	return time.Since(start), err
 }
 
-// recordChanges sets the Targets and Changed of s, which has just run. The
-// target is looked up now, on the connection of the migration, so that the name
-// means what it meant to the statement.
-func (o *observer) recordChanges(ctx context.Context, s *Statement, tag pgconn.CommandTag) error {
-	name, err := migration.ChangedTable(s.SQL)
-	if err != nil || name == "" {
-		return err
-	}
-	// A view leads to the relations that it selects from.
-	rows, err := o.conn.Query(ctx, `
-		WITH RECURSIVE target(oid) AS (
-			SELECT pg_catalog.to_regclass($1)::oid
-			UNION
-			SELECT d.refobjid
-			FROM target t
-			JOIN pg_catalog.pg_class c ON c.oid = t.oid AND c.relkind = 'v'
-			JOIN pg_catalog.pg_rewrite w ON w.ev_class = c.oid
-			JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.objid = w.oid
-				AND d.refclassid = 'pg_catalog.pg_class'::regclass
-		)
-		SELECT oid FROM target WHERE oid IS NOT NULL`, name)
+// targets returns the Targets of the statement sql, which has just run. The
+// names are looked up now, on the connection of the migration, so that they mean
+// what they meant to the statement.
+func (o *observer) targets(ctx context.Context, sql string) ([][]string, error) {
+	names, _, err := migration.DataChanges(sql)
 	if err != nil {
-		return fmt.Errorf("find the table of %q: %w", s.SQL, err)
+		return nil, err
 	}
-	oids, err := pgx.CollectRows(rows, pgx.RowTo[uint32])
-	if err != nil {
-		return fmt.Errorf("find the table of %q: %w", s.SQL, err)
-	}
-	for _, oid := range oids {
-		// Not a table that the migration made.
-		if t := o.tables[oid]; t != nil {
-			s.Targets = append(s.Targets, t.name)
+	var targets [][]string
+	for _, name := range names {
+		// A view leads to the relations that it selects from.
+		rows, err := o.conn.Query(ctx, `
+			WITH RECURSIVE target(oid) AS (
+				SELECT pg_catalog.to_regclass($1)::oid
+				UNION
+				SELECT d.refobjid
+				FROM target t
+				JOIN pg_catalog.pg_class c ON c.oid = t.oid AND c.relkind = 'v'
+				JOIN pg_catalog.pg_rewrite w ON w.ev_class = c.oid
+				JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.objid = w.oid
+					AND d.refclassid = 'pg_catalog.pg_class'::regclass
+			)
+			SELECT oid FROM target WHERE oid IS NOT NULL`, name)
+		if err != nil {
+			return nil, fmt.Errorf("find the table %s: %w", name, err)
+		}
+		oids, err := pgx.CollectRows(rows, pgx.RowTo[uint32])
+		if err != nil {
+			return nil, fmt.Errorf("find the table %s: %w", name, err)
+		}
+		var tables []string
+		for _, oid := range oids {
+			// Not a table that the migration made.
+			if t := o.tables[oid]; t != nil {
+				tables = append(tables, t.name)
+			}
+		}
+		if len(tables) > 0 {
+			slices.Sort(tables)
+			targets = append(targets, tables)
 		}
 	}
-	slices.Sort(s.Targets)
-	s.Changed = tag.RowsAffected()
-	return nil
+	return targets, nil
 }
 
 // tracked returns the locks that are on tables of the snapshot, sorted by table
@@ -370,8 +380,7 @@ func (o *observer) tracked(locks []lockKey) []lockKey {
 // tableState is what the migration's connection sees of a table.
 type tableState struct {
 	filenode uint32
-	// changed counts the rows updated or deleted, at least since the
-	// transaction began.
+	// changed counts the rows updated or deleted since the database was made.
 	changed int64
 }
 
@@ -379,7 +388,8 @@ type tableState struct {
 func (o *observer) readTables(ctx context.Context) (map[uint32]tableState, error) {
 	rows, err := o.conn.Query(ctx, `
 		SELECT oid, COALESCE(pg_catalog.pg_relation_filenode(oid), 0),
-			pg_catalog.pg_stat_get_xact_tuples_updated(oid) + pg_catalog.pg_stat_get_xact_tuples_deleted(oid)
+			pg_catalog.pg_stat_get_tuples_updated(oid) + pg_catalog.pg_stat_get_tuples_deleted(oid)
+			+ pg_catalog.pg_stat_get_xact_tuples_updated(oid) + pg_catalog.pg_stat_get_xact_tuples_deleted(oid)
 		FROM pg_catalog.pg_class WHERE relkind IN ('r', 'p')`)
 	if err != nil {
 		return nil, fmt.Errorf("read tables: %w", err)
@@ -409,6 +419,19 @@ func (o *observer) rewritten(states map[uint32]tableState) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// changedRows returns the rows of each table that were updated or deleted
+// between previous and states.
+func (o *observer) changedRows(states, previous map[uint32]tableState) map[string]int64 {
+	rows := map[string]int64{}
+	for oid, state := range states {
+		// TRUNCATE takes back what its own transaction counted.
+		if t := o.tables[oid]; t != nil && state.changed > previous[oid].changed {
+			rows[t.name] = state.changed - previous[oid].changed
+		}
+	}
+	return rows
 }
 
 // changed returns the tables that have more rows changed than in baseline and

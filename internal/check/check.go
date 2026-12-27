@@ -176,7 +176,7 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 			})
 			// With a seed, what a statement matches is the user's answer.
 			if cfg.Seed == "" {
-				warnings, err := checkMatched(large.runs, cfg.Rows, cfg.SampleLarge)
+				warnings, err := checkChanges(large.runs, large.loaded, cfg, result.Status)
 				if err != nil {
 					return none, err
 				}
@@ -229,18 +229,6 @@ func plan(touched []string, given map[string]int64, sampleLarge int64) (map[stri
 	return sizes, estimate.SampleSizes(largest, sampleLarge)
 }
 
-// generatedRows returns the rows to generate in each of tables at the two
-// volumes. Each table has the volumes of its own production size.
-func generatedRows(tables []seed.Table, given map[string]int64, sampleLarge int64) (small, large map[string]int64) {
-	small, large = map[string]int64{}, map[string]int64{}
-	for _, table := range tables {
-		prod, _ := prodRows(given, table.Name)
-		sizes := estimate.SampleSizes(prod, sampleLarge)
-		small[table.Name], large[table.Name] = sizes.Small, sizes.Large
-	}
-	return small, large
-}
-
 // seedVolume creates the template database db with the seed run for rows rows.
 func seedVolume(ctx context.Context, server *pg.Server, db, sql string, rows int64) error {
 	if err := server.CreateDB(ctx, db, baseDB); err != nil {
@@ -252,38 +240,11 @@ func seedVolume(ctx context.Context, server *pg.Server, db, sql string, rows int
 	return vacuum(ctx, server, db)
 }
 
-// generateVolume creates the template database db with generated data.
-func generateVolume(ctx context.Context, server *pg.Server, db string, tables []seed.Table, rows map[string]int64) error {
-	if err := server.CreateDB(ctx, db, baseDB); err != nil {
-		return err
-	}
-	conn, err := pgx.Connect(ctx, server.DSN(db))
-	if err != nil {
-		return err
-	}
-	defer conn.Close(ctx)
-	if err := seed.Fill(ctx, conn, tables, rows); err != nil {
-		return err
-	}
-	return vacuum(ctx, server, db)
-}
-
 func vacuum(ctx context.Context, server *pg.Server, db string) error {
 	if err := server.Psql(ctx, db, "VACUUM ANALYZE;", nil); err != nil {
 		return fmt.Errorf("vacuum: %w", err)
 	}
 	return nil
-}
-
-// readSchema reads the tables of the database at dsn. It closes its connection,
-// because a database with one cannot be used as a template.
-func readSchema(ctx context.Context, dsn string) ([]seed.Table, error) {
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close(ctx)
-	return seed.ReadSchema(ctx, conn)
 }
 
 // setLoaded sets the small and large sizes of each table to the rows that were
@@ -333,35 +294,6 @@ func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[str
 	}
 	slices.Sort(missing)
 	return slices.Compact(missing)
-}
-
-// checkMatched looks for UPDATE, DELETE and MERGE statements that changed no
-// row in any run: the generated data had nothing for them, so they were not
-// measured. That is an error if the table has more than sampleLarge rows in
-// production, and a warning if not.
-func checkMatched(runs []observe.Run, given map[string]int64, sampleLarge int64) (warnings []string, err error) {
-	for u, unit := range runs[0].Units {
-		for i, s := range unit.Statements {
-			matched := slices.ContainsFunc(runs, func(r observe.Run) bool { return r.Units[u].Statements[i].Changed > 0 })
-			if matched || len(s.Targets) == 0 {
-				continue
-			}
-			var table string // the largest of the targets
-			var largest int64
-			for _, target := range s.Targets {
-				if prod, _ := prodRows(given, target); table == "" || prod > largest {
-					table, largest = target, prod
-				}
-			}
-			message := fmt.Sprintf("no generated row matched %q, so what it does to %s could not be measured: "+
-				"pass --seed with SQL that inserts matching rows", s.SQL, table)
-			if largest > sampleLarge {
-				return nil, errors.New(message)
-			}
-			warnings = append(warnings, message)
-		}
-	}
-	return warnings, nil
 }
 
 // namesOutsideTx returns the relations named by the statements that run outside
@@ -497,15 +429,6 @@ func measure(ctx context.Context, server *pg.Server, db, template string, units 
 		return none, err
 	}
 	return run, nil
-}
-
-// rejectsData reports whether a migration failed because of the values in the
-// tables: a data exception (class 22) or a broken constraint (class 23).
-func rejectsData(err error) bool {
-	var failure *observe.MigrationError
-	var pgErr *pgconn.PgError
-	return errors.As(err, &failure) && errors.As(failure, &pgErr) &&
-		(strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23"))
 }
 
 // failed turns the error of a measurement into a result if the migration caused

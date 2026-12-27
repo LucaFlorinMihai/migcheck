@@ -345,3 +345,26 @@ func TestUnknownFormat(t *testing.T) {
 		t.Errorf("wrote %q", b.String())
 	}
 }
+
+func TestLockHeldNote(t *testing.T) {
+	const lockLine = "  Lock:      ACCESS EXCLUSIVE on orders (blocks reads and writes)"
+	tests := []struct {
+		name            string
+		sampled         bool
+		statement, held time.Duration
+		note            string
+	}{
+		{"equal after rounding", false, 80 * time.Second, 80*time.Second + 3*ms, ""},
+		{"sampled, equal after rounding", true, 80 * time.Second, 80*time.Second - 3*ms, ""},
+		{"sampled, shorter than the statement", true, 80 * time.Second, 2 * time.Second, ", held ~2s"},
+		{"sampled, longer than the statement", true, 2 * time.Second, 3 * time.Second, ", held ~3s"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r := blocksResult()
+			s := &r.Statements[0]
+			s.Sampled, s.Estimate, s.Locks[0].Estimate = test.sampled, test.statement, test.held
+			wantLines(t, render(t, r, "text"), lockLine+test.note)
+		})
+	}
+}

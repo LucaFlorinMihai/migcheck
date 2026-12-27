@@ -100,9 +100,7 @@ func details(s estimate.StatementReport) []detail {
 	var d []detail
 	for _, l := range s.Locks {
 		if lock := describeLock(l); lock != "" {
-			if l.Estimate > s.Estimate {
-				lock += ", held until commit, ~" + formatDuration(l.Estimate)
-			}
+			lock += heldNote(l, s)
 			d = append(d, detail{"Lock", lock})
 		}
 	}
@@ -127,6 +125,19 @@ func details(s estimate.StatementReport) []detail {
 		estimated += fmt.Sprintf(" (assumed, set --rows %s=N)", shortName(s.SizeTable))
 	}
 	return append(d, detail{"Measured", measured}, detail{"Estimate", estimated})
+}
+
+// heldNote says how long l lasts, if that reads differently from the estimate
+// of s. Without it a lock that outlasts its statement would not show.
+func heldNote(l estimate.LockReport, s estimate.StatementReport) string {
+	held := formatDuration(l.Estimate)
+	switch {
+	case held == formatDuration(s.Estimate):
+		return ""
+	case s.Sampled: // ran outside a transaction, so there is no commit
+		return ", held ~" + held
+	}
+	return ", held until commit, ~" + held
 }
 
 // lockNames are the Postgres names of the modes worth showing. The modes that

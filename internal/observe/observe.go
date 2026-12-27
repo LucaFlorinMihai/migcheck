@@ -1,0 +1,356 @@
+// Package observe runs a migration and records which table locks each statement
+// takes, for how long, and which tables it rewrites.
+package observe
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"migcheck/internal/migration"
+)
+
+// RowLocks is the Lock.Mode that says that UPDATE, DELETE or MERGE changed
+// rows, which stay locked until the transaction ends.
+const RowLocks = "RowLocks"
+
+// closeTimeout bounds closing a connection, which happens even after the
+// caller's context is cancelled.
+const closeTimeout = 5 * time.Second
+
+// Lock is a lock on a table that existed before the migration.
+type Lock struct {
+	Table string        // "public.orders"
+	Mode  string        // pg_locks.mode, or RowLocks
+	Held  time.Duration // set only when Unit.Tx is false
+}
+
+// Statement is what one statement of the migration did.
+type Statement struct {
+	SQL      string
+	Duration time.Duration // the last one of a transaction includes COMMIT
+	// Locks holds only the locks that the earlier statements of the same
+	// transaction did not already hold.
+	Locks     []Lock
+	Rewritten []string // tables that got a new filenode
+}
+
+// Unit is what one migration.Unit did.
+type Unit struct {
+	Tx         bool
+	Statements []Statement
+}
+
+// Run is what a whole migration did.
+type Run struct {
+	Units []Unit
+}
+
+// Tables returns every table locked in any mode, sorted.
+func (r Run) Tables() []string {
+	var tables []string
+	for _, u := range r.Units {
+		for _, s := range u.Statements {
+			for _, l := range s.Locks {
+				tables = append(tables, l.Table)
+			}
+		}
+	}
+	slices.Sort(tables)
+	return slices.Compact(tables)
+}
+
+// MigrationError is an error caused by the migration itself, as opposed to one
+// that kept the tool from measuring it.
+type MigrationError struct {
+	SQL string // the failing statement, or COMMIT
+	Err error
+}
+
+func (e *MigrationError) Error() string {
+	return fmt.Sprintf("migration failed: %v\nstatement: %s", e.Err, e.SQL)
+}
+
+func (e *MigrationError) Unwrap() error { return e.Err }
+
+// Migrate runs units on the database at dsn, all on one connection so that SET
+// keeps its effect, and records what each statement did. Locks on tables that
+// the migration creates are ignored.
+func Migrate(ctx context.Context, dsn string, units []migration.Unit) (Run, error) {
+	conn, err := connect(ctx, dsn)
+	if err != nil {
+		return Run{}, err
+	}
+	defer closeConn(conn)
+	// A second connection watches the statements that run outside a transaction.
+	monitor, err := connect(ctx, dsn)
+	if err != nil {
+		return Run{}, err
+	}
+	defer closeConn(monitor)
+
+	tables, err := snapshot(ctx, conn)
+	if err != nil {
+		return Run{}, fmt.Errorf("list tables: %w", err)
+	}
+	o := &observer{conn: conn, monitor: monitor, tables: tables}
+
+	var run Run
+	for _, u := range units {
+		var unit Unit
+		if u.Tx {
+			unit, err = o.inTransaction(ctx, u.Statements)
+		} else {
+			unit, err = o.outsideTransaction(ctx, u.Statements)
+		}
+		if err != nil {
+			return Run{}, err
+		}
+		run.Units = append(run.Units, unit)
+	}
+	return run, nil
+}
+
+func connect(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	// No cached prepared statements: the migration could deallocate them.
+	config.DefaultQueryExecMode = pgx.QueryExecModeExec
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	return conn, nil
+}
+
+func closeConn(conn *pgx.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	// Nothing to do if it fails: the measurements are already taken.
+	_ = conn.Close(ctx)
+}
+
+// table is a table as it was before the migration, except for filenode.
+type table struct {
+	name     string
+	filenode uint32 // as of the last statement
+}
+
+// snapshot lists the tables by oid. Locks are matched against this list and not
+// against the catalog of the moment, so that dropped tables are still seen and
+// new ones are ignored.
+func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
+	rows, err := conn.Query(ctx, `
+		SELECT c.oid, n.nspname || '.' || c.relname, COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
+	if err != nil {
+		return nil, err
+	}
+	tables := map[uint32]*table{}
+	var oid, filenode uint32
+	var name string
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &filenode}, func() error {
+		tables[oid] = &table{name: name, filenode: filenode}
+		return nil
+	})
+	return tables, err
+}
+
+type lockKey struct {
+	table uint32 // oid
+	mode  string
+}
+
+// readLocks returns the relation locks that the backend pid holds.
+func readLocks(ctx context.Context, conn *pgx.Conn, pid uint32) ([]lockKey, error) {
+	rows, err := conn.Query(ctx, fmt.Sprintf(`
+		SELECT relation, mode FROM pg_catalog.pg_locks
+		WHERE locktype = 'relation' AND granted AND pid = %d`, pid))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (lockKey, error) {
+		var k lockKey
+		err := row.Scan(&k.table, &k.mode)
+		return k, err
+	})
+}
+
+type observer struct {
+	conn    *pgx.Conn // runs the migration
+	monitor *pgx.Conn
+	tables  map[uint32]*table
+}
+
+// inTransaction runs statements in one transaction. A failed transaction is
+// rolled back when Migrate closes the connection.
+func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit, error) {
+	unit := Unit{Tx: true}
+	if _, _, err := o.execute(ctx, "BEGIN"); err != nil {
+		return unit, fmt.Errorf("begin: %w", err)
+	}
+	seen := map[lockKey]bool{}
+	rowLocked := map[uint32]bool{}
+	for _, sql := range statements {
+		tag, duration, err := o.execute(ctx, sql)
+		if err != nil {
+			return unit, statementError(ctx, sql, err)
+		}
+		s := Statement{SQL: sql, Duration: duration}
+
+		locks, err := readLocks(ctx, o.conn, o.conn.PgConn().PID())
+		if err != nil {
+			return unit, fmt.Errorf("read locks: %w", err)
+		}
+		held := o.tracked(locks)
+		for _, k := range held {
+			if !seen[k] {
+				seen[k] = true
+				s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode})
+			}
+		}
+		if changedRows(tag) {
+			for _, k := range held {
+				if k.mode == "RowExclusiveLock" && !rowLocked[k.table] {
+					rowLocked[k.table] = true
+					s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: RowLocks})
+				}
+			}
+		}
+
+		if s.Rewritten, err = o.rewritten(ctx); err != nil {
+			return unit, err
+		}
+		unit.Statements = append(unit.Statements, s)
+	}
+
+	_, duration, err := o.execute(ctx, "COMMIT")
+	if err != nil {
+		return unit, statementError(ctx, "COMMIT", err)
+	}
+	if n := len(unit.Statements); n > 0 {
+		unit.Statements[n-1].Duration += duration
+	}
+	return unit, nil
+}
+
+// outsideTransaction runs statements on their own. Their locks are gone when
+// they return, so another connection samples them while they run.
+func (o *observer) outsideTransaction(ctx context.Context, statements []string) (Unit, error) {
+	var unit Unit
+	pid := o.conn.PgConn().PID()
+	for _, sql := range statements {
+		sampler := startSampler(func() ([]lockKey, error) { return readLocks(ctx, o.monitor, pid) })
+		_, duration, err := o.execute(ctx, sql)
+		held, sampleErr := sampler.finish()
+		if err != nil {
+			return unit, statementError(ctx, sql, err)
+		}
+		if sampleErr != nil {
+			return unit, fmt.Errorf("sample locks: %w", sampleErr)
+		}
+
+		s := Statement{SQL: sql, Duration: duration}
+		for _, k := range o.tracked(slices.Collect(maps.Keys(held))) {
+			s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode, Held: held[k]})
+		}
+		if s.Rewritten, err = o.rewritten(ctx); err != nil {
+			return unit, err
+		}
+		unit.Statements = append(unit.Statements, s)
+	}
+	return unit, nil
+}
+
+// execute runs sql as it is, with the simple query protocol, and measures it.
+func (o *observer) execute(ctx context.Context, sql string) (pgconn.CommandTag, time.Duration, error) {
+	start := time.Now()
+	results, err := o.conn.PgConn().Exec(ctx, sql).ReadAll()
+	duration := time.Since(start)
+	var tag pgconn.CommandTag
+	if n := len(results); n > 0 {
+		tag = results[n-1].CommandTag
+	}
+	return tag, duration, err
+}
+
+// tracked returns the locks that are on tables of the snapshot, sorted by table
+// name and mode.
+func (o *observer) tracked(locks []lockKey) []lockKey {
+	locks = slices.DeleteFunc(locks, func(k lockKey) bool { return o.tables[k.table] == nil })
+	slices.SortFunc(locks, func(a, b lockKey) int {
+		return cmp.Or(strings.Compare(o.tables[a.table].name, o.tables[b.table].name), strings.Compare(a.mode, b.mode))
+	})
+	return locks
+}
+
+// rewritten returns the tables whose filenode changed since the last call.
+// Dropped tables have no filenode left and are not reported.
+func (o *observer) rewritten(ctx context.Context) ([]string, error) {
+	rows, err := o.conn.Query(ctx, `
+		SELECT oid, COALESCE(pg_catalog.pg_relation_filenode(oid), 0)
+		FROM pg_catalog.pg_class WHERE relkind IN ('r', 'p')`)
+	if err != nil {
+		return nil, fmt.Errorf("read filenodes: %w", err)
+	}
+	var names []string
+	var oid, filenode uint32
+	_, err = pgx.ForEachRow(rows, []any{&oid, &filenode}, func() error {
+		if t := o.tables[oid]; t != nil && t.filenode != filenode {
+			t.filenode = filenode
+			names = append(names, t.name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read filenodes: %w", err)
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// changedRows reports whether a statement locked rows that it changed.
+func changedRows(tag pgconn.CommandTag) bool {
+	// CommandTag has no method for MERGE.
+	return (tag.Update() || tag.Delete() || strings.HasPrefix(tag.String(), "MERGE ")) && tag.RowsAffected() > 0
+}
+
+// statementError says whether the migration or the measuring is to blame for
+// err, which running sql returned.
+func statementError(ctx context.Context, sql string, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("run %q: %w", sql, ctx.Err())
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && causedByMigration(pgErr.Code) {
+		return &MigrationError{SQL: sql, Err: err}
+	}
+	return fmt.Errorf("run %q: %w", sql, err)
+}
+
+// causedByMigration reports whether an SQLSTATE is about the statement and not
+// about the server.
+func causedByMigration(code string) bool {
+	switch code {
+	case "57P01", "57P02", "57P03": // shutdown, crash, cannot connect now
+		return false
+	}
+	for _, class := range []string{"53", "58", "XX"} { // resources, system, internal
+		if strings.HasPrefix(code, class) {
+			return false
+		}
+	}
+	return true
+}

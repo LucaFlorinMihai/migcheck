@@ -1,0 +1,398 @@
+//go:build integration
+
+package observe
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"migcheck/internal/migration"
+	"migcheck/internal/pg"
+)
+
+const template = "base"
+
+const schema = `
+CREATE TABLE t (id int PRIMARY KEY, v text);
+INSERT INTO t SELECT g, 'v' FROM generate_series(1, 250000) g;
+CREATE TABLE other (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+INSERT INTO other VALUES (1);
+`
+
+var (
+	server    *pg.Server
+	databases atomic.Int64
+)
+
+func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+// runTests shares one server between the tests of the package.
+func runTests(m *testing.M) int {
+	ctx := context.Background()
+	s, err := pg.Start(ctx, "17")
+	if err != nil {
+		log.Printf("Start: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := s.Stop(); err != nil {
+			log.Printf("Stop: %v", err)
+		}
+	}()
+	if err := s.CreateDB(ctx, template, ""); err != nil {
+		log.Print(err)
+		return 1
+	}
+	if err := s.Psql(ctx, template, schema, nil); err != nil {
+		log.Print(err)
+		return 1
+	}
+	server = s
+	return m.Run()
+}
+
+// newDB returns the DSN of a fresh copy of the template.
+func newDB(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	name := fmt.Sprintf("test%d", databases.Add(1))
+	if err := server.CreateDB(ctx, name, template); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := server.DropDB(ctx, name); err != nil {
+			t.Error(err)
+		}
+	})
+	return server.DSN(name)
+}
+
+func inTx(statements ...string) migration.Unit {
+	return migration.Unit{Statements: statements, Tx: true}
+}
+
+func outsideTx(statement string) migration.Unit {
+	return migration.Unit{Statements: []string{statement}}
+}
+
+func migrate(t *testing.T, units ...migration.Unit) Run {
+	t.Helper()
+	run, err := Migrate(context.Background(), newDB(t), units)
+	if err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return run
+}
+
+// locks lists the locks of s as "table mode".
+func locks(s Statement) []string {
+	var list []string
+	for _, l := range s.Locks {
+		list = append(list, l.Table+" "+l.Mode)
+	}
+	return list
+}
+
+func wantLocks(t *testing.T, s Statement, want ...string) {
+	t.Helper()
+	if got := locks(s); !slices.Equal(got, want) {
+		t.Errorf("locks of %q = %q, want %q", s.SQL, got, want)
+	}
+}
+
+func wantLock(t *testing.T, s Statement, want string) {
+	t.Helper()
+	if got := locks(s); !slices.Contains(got, want) {
+		t.Errorf("locks of %q = %q, want them to include %q", s.SQL, got, want)
+	}
+}
+
+func TestAddColumn(t *testing.T) {
+	run := migrate(t, inTx("ALTER TABLE t ADD c int"))
+
+	s := run.Units[0].Statements[0]
+	wantLocks(t, s, "public.t AccessExclusiveLock")
+	if len(s.Rewritten) != 0 {
+		t.Errorf("Rewritten = %q, want none", s.Rewritten)
+	}
+	if !run.Units[0].Tx || s.SQL != "ALTER TABLE t ADD c int" || s.Duration <= 0 {
+		t.Errorf("unit = %+v, want the statement, its duration and Tx", run.Units[0])
+	}
+	if s.Locks[0].Held != 0 {
+		t.Errorf("Held = %v, want 0 inside a transaction", s.Locks[0].Held)
+	}
+}
+
+func TestRewrite(t *testing.T) {
+	run := migrate(t, inTx("ALTER TABLE t ALTER id TYPE bigint", "ALTER TABLE t ADD c int"))
+
+	first, second := run.Units[0].Statements[0], run.Units[0].Statements[1]
+	if !slices.Equal(first.Rewritten, []string{"public.t"}) {
+		t.Errorf("Rewritten = %q, want public.t", first.Rewritten)
+	}
+	if len(second.Rewritten) != 0 {
+		t.Errorf("Rewritten of the next statement = %q, want none", second.Rewritten)
+	}
+}
+
+func TestDropTable(t *testing.T) {
+	run := migrate(t, inTx("DROP TABLE t"))
+
+	s := run.Units[0].Statements[0]
+	wantLock(t, s, "public.t AccessExclusiveLock")
+	if len(s.Rewritten) != 0 {
+		t.Errorf("Rewritten = %q, want none", s.Rewritten)
+	}
+}
+
+func TestCreatedTableIgnored(t *testing.T) {
+	run := migrate(t, inTx("CREATE TABLE n(id int)", "ALTER TABLE n ADD c int"))
+
+	for _, s := range run.Units[0].Statements {
+		wantLocks(t, s)
+	}
+}
+
+func TestNewLocksPerTransaction(t *testing.T) {
+	run := migrate(t,
+		inTx("SELECT count(*) FROM t", "ALTER TABLE t ADD a int", "ALTER TABLE t ADD b int"),
+		inTx("ALTER TABLE t ADD c int"),
+	)
+
+	first := run.Units[0].Statements
+	wantLocks(t, first[0], "public.t AccessShareLock")
+	wantLocks(t, first[1], "public.t AccessExclusiveLock")
+	wantLocks(t, first[2])
+	wantLocks(t, run.Units[1].Statements[0], "public.t AccessExclusiveLock")
+}
+
+func TestTables(t *testing.T) {
+	run := migrate(t, inTx("ALTER TABLE t ADD c int"), inTx("SELECT * FROM other"))
+
+	if got, want := run.Tables(), []string{"public.other", "public.t"}; !slices.Equal(got, want) {
+		t.Errorf("Tables() = %q, want %q", got, want)
+	}
+}
+
+func TestConcurrently(t *testing.T) {
+	run := migrate(t, outsideTx("CREATE INDEX CONCURRENTLY i ON t(v)"))
+
+	s := run.Units[0].Statements[0]
+	wantLocks(t, s, "public.t ShareUpdateExclusiveLock")
+	if run.Units[0].Tx || s.Duration <= 0 {
+		t.Errorf("unit = %+v, want a duration and no Tx", run.Units[0])
+	}
+	if len(s.Locks) == 1 && s.Locks[0].Held <= 0 {
+		t.Errorf("Held = %v, want more than 0", s.Locks[0].Held)
+	}
+}
+
+func TestRewriteOutsideTransaction(t *testing.T) {
+	run := migrate(t, outsideTx("VACUUM FULL t"))
+
+	s := run.Units[0].Statements[0]
+	wantLock(t, s, "public.t AccessExclusiveLock")
+	if !slices.Equal(s.Rewritten, []string{"public.t"}) {
+		t.Errorf("Rewritten = %q, want public.t", s.Rewritten)
+	}
+}
+
+func TestUpdate(t *testing.T) {
+	run := migrate(t, inTx("UPDATE t SET v = 'x'"))
+
+	wantLocks(t, run.Units[0].Statements[0], "public.t RowExclusiveLock", "public.t RowLocks")
+}
+
+func TestRowLocks(t *testing.T) {
+	run := migrate(t,
+		inTx(
+			"UPDATE t SET v = 'x' WHERE id < 0",
+			"INSERT INTO other VALUES (2)",
+			"DELETE FROM t WHERE id = 1",
+			"UPDATE t SET v = 'x' WHERE id = 2",
+		),
+		inTx("MERGE INTO t USING (VALUES (3)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 'x'"),
+	)
+
+	s := run.Units[0].Statements
+	wantLocks(t, s[0], "public.t RowExclusiveLock")
+	wantLocks(t, s[1], "public.other RowExclusiveLock")
+	// The transaction holds RowExclusiveLock on both tables when rows change.
+	wantLocks(t, s[2], "public.other RowLocks", "public.t RowLocks")
+	wantLocks(t, s[3])
+	wantLock(t, run.Units[1].Statements[0], "public.t RowLocks")
+}
+
+func TestSessionSettingsPersist(t *testing.T) {
+	run := migrate(t,
+		inTx("CREATE SCHEMA s", "SET search_path = s, public"),
+		inTx("CREATE TABLE made (id int)"),
+		outsideTx("CREATE INDEX CONCURRENTLY i ON made(id)"),
+		inTx("ALTER TABLE t ADD c int"),
+	)
+
+	wantLocks(t, run.Units[3].Statements[0], "public.t AccessExclusiveLock")
+}
+
+// A trailing comment must not swallow anything sent with the statement.
+func TestTrailingComment(t *testing.T) {
+	run := migrate(t, inTx("ALTER TABLE t ADD c int -- why"))
+
+	wantLocks(t, run.Units[0].Statements[0], "public.t AccessExclusiveLock")
+}
+
+func TestDurationIncludesCommit(t *testing.T) {
+	const setup = `CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+		'BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END'`
+	const trigger = `CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON other
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()`
+
+	run := migrate(t, inTx(setup, trigger), inTx("INSERT INTO other VALUES (2)", "SELECT 1"))
+
+	s := run.Units[1].Statements
+	if s[0].Duration >= 300*time.Millisecond || s[1].Duration < 300*time.Millisecond {
+		t.Errorf("durations = %v and %v, want the commit counted in the last one", s[0].Duration, s[1].Duration)
+	}
+}
+
+func wantMigrationError(t *testing.T, err error, sql, code string) {
+	t.Helper()
+	var failed *MigrationError
+	if !errors.As(err, &failed) {
+		t.Fatalf("error = %v, want a *MigrationError", err)
+	}
+	if failed.SQL != sql {
+		t.Errorf("SQL = %q, want %q", failed.SQL, sql)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != code {
+		t.Errorf("error = %v, want SQLSTATE %s", err, code)
+	}
+}
+
+func TestFailure(t *testing.T) {
+	_, err := Migrate(context.Background(), newDB(t), []migration.Unit{inTx("ALTER TABLE nope ADD c int")})
+
+	wantMigrationError(t, err, "ALTER TABLE nope ADD c int", "42P01")
+}
+
+func TestFailureOutsideTransaction(t *testing.T) {
+	const sql = "CREATE INDEX CONCURRENTLY i ON nope(v)"
+
+	_, err := Migrate(context.Background(), newDB(t), []migration.Unit{outsideTx(sql)})
+
+	wantMigrationError(t, err, sql, "42P01")
+}
+
+func TestCommitFails(t *testing.T) {
+	_, err := Migrate(context.Background(), newDB(t), []migration.Unit{inTx("INSERT INTO other VALUES (1)")})
+
+	wantMigrationError(t, err, "COMMIT", "23505")
+}
+
+func wantPlainError(t *testing.T, err error) {
+	t.Helper()
+	var failed *MigrationError
+	if err == nil || errors.As(err, &failed) {
+		t.Fatalf("error = %v, want an error that is not a *MigrationError", err)
+	}
+}
+
+func TestCancelledContext(t *testing.T) {
+	for name, unit := range map[string]migration.Unit{
+		"in a transaction":    inTx("SELECT pg_sleep(30)"),
+		"outside transaction": outsideTx("SELECT pg_sleep(30)"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dsn := newDB(t)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+
+			_, err := Migrate(ctx, dsn, []migration.Unit{unit})
+
+			wantPlainError(t, err)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("error = %v, want context.DeadlineExceeded", err)
+			}
+		})
+	}
+}
+
+func TestLostConnection(t *testing.T) {
+	_, err := Migrate(context.Background(), newDB(t),
+		[]migration.Unit{inTx("SELECT pg_terminate_backend(pg_backend_pid())")})
+
+	wantPlainError(t, err)
+}
+
+func TestSamplerFailure(t *testing.T) {
+	const killOthers = `DO $$ BEGIN
+		PERFORM pg_terminate_backend(pid) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid();
+		PERFORM pg_sleep(0.5);
+	END $$`
+
+	_, err := Migrate(context.Background(), newDB(t), []migration.Unit{outsideTx(killOthers)})
+
+	wantPlainError(t, err)
+	if !strings.Contains(err.Error(), "sample locks") {
+		t.Errorf("error = %v, want it to come from the sampler", err)
+	}
+}
+
+func TestConnectionsClosed(t *testing.T) {
+	ctx := context.Background()
+	for name, sql := range map[string]string{"success": "SELECT 1", "failure": "SELECT nope"} {
+		t.Run(name, func(t *testing.T) {
+			dsn := newDB(t)
+			_, _ = Migrate(ctx, dsn, []migration.Unit{inTx(sql)})
+
+			conn, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			const others = `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND pid <> pg_backend_pid()`
+			// The server removes a backend shortly after its client leaves.
+			var n int
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if err := conn.QueryRow(ctx, others).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n == 0 || time.Now().After(deadline) {
+					break
+				}
+			}
+			if n != 0 {
+				t.Errorf("%d connections are still open", n)
+			}
+		})
+	}
+}
+
+func TestErrorClasses(t *testing.T) {
+	for code, byMigration := range map[string]bool{
+		"42P01": true, "23505": true, "55P03": true, "57014": true,
+		"53100": false, "58030": false, "XX000": false, "57P01": false, "57P02": false, "57P03": false,
+	} {
+		err := statementError(context.Background(), "SELECT 1", &pgconn.PgError{Code: code})
+		var failed *MigrationError
+		if got := errors.As(err, &failed); got != byMigration {
+			t.Errorf("SQLSTATE %s: MigrationError = %v, want %v", code, got, byMigration)
+		}
+	}
+}

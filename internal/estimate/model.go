@@ -15,10 +15,11 @@ type Sizes struct {
 }
 
 // SampleSizes returns the row counts to measure a table of prod rows at: a
-// quarter of large and large, or less if production is smaller than that.
+// quarter of large and large, or less if production is smaller than that. An
+// empty table is measured empty.
 func SampleSizes(prod, large int64) Sizes {
 	top := min(prod, large)
-	return Sizes{Small: max(top/4, 1), Large: top, Prod: prod}
+	return Sizes{Small: min(max(top/4, 1), top), Large: top, Prod: prod}
 }
 
 // Model is how long something takes at a number of rows.

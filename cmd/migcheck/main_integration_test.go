@@ -134,6 +134,36 @@ func TestSeedIgnoresRows(t *testing.T) {
 	wantUnmeasured(t, code, stdout, stderr, "public.orders", ":rows", "--rows orders=N")
 }
 
+// Too few rows to measure growth: this seed once gave OK for a migration that
+// blocks for more than a minute.
+func TestSeedLoadsTooFewRows(t *testing.T) {
+	seed := file(t, "seed.sql", `
+		INSERT INTO customers SELECT g, g::text FROM generate_series(1, :rows / 1000) g;
+		INSERT INTO orders SELECT g, g % (:rows / 1000) + 1, 1, NULL, now() FROM generate_series(1, :rows) g;`)
+
+	code, stdout, stderr := runMigration(t, "ALTER TABLE customers ALTER id TYPE bigint",
+		"--seed", seed, "--rows", "customers=50000000")
+
+	wantUnmeasured(t, code, stdout, stderr, "public.customers", "250 and 1000 rows", ":rows", "--rows customers=N")
+}
+
+// A table that the seed leaves empty needs --rows 0, as an empty default
+// partition does.
+func TestEmptyTable(t *testing.T) {
+	schema := file(t, "schema.sql", `
+		CREATE TABLE events (id int) PARTITION BY RANGE (id);
+		CREATE TABLE events_all PARTITION OF events FOR VALUES FROM (0) TO (100000000);
+		CREATE TABLE events_rest PARTITION OF events DEFAULT;`)
+	seed := file(t, "seed.sql", "INSERT INTO events SELECT generate_series(1, :rows);")
+	args := []string{"--schema", schema, "--seed", seed, "--rows", "events=100", "--rows", "events_all=100"}
+
+	code, stdout, stderr := runMigration(t, "ALTER TABLE events ADD c int", args...)
+	wantUnmeasured(t, code, stdout, stderr, "public.events_rest", "--rows events_rest=0", "empty in production")
+
+	code, stdout, _ = runMigration(t, "ALTER TABLE events ADD c int", append(args, "--rows", "events_rest=0")...)
+	wantVerdict(t, code, stdout, 0, "OK")
+}
+
 // DROP INDEX CONCURRENTLY removes the name that leads to the table, so the table
 // must be found before the trial run.
 func TestDroppedIndexTouchesItsTable(t *testing.T) {

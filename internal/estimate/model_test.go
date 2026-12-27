@@ -69,6 +69,7 @@ func TestSampleSizes(t *testing.T) {
 		{50_000_000, 1_000_000, Sizes{Small: 250_000, Large: 1_000_000, Prod: 50_000_000}},
 		{200, 1_000_000, Sizes{Small: 50, Large: 200, Prod: 200}},
 		{1, 1_000_000, Sizes{Small: 1, Large: 1, Prod: 1}},
+		{0, 1_000_000, Sizes{}},
 	}
 	for _, tt := range tests {
 		if got := SampleSizes(tt.prod, tt.large); got != tt.want {

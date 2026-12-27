@@ -56,14 +56,14 @@ func TestParseArgsOptionsAroundTheFile(t *testing.T) {
 
 	cfg, format, err := parseArgs([]string{
 		"--schema", shopSchema, "--rows", "orders=5", "--tx=none", path,
-		"--seed", shopSeed, "--rows", "audit.events=1000000000000", "--max-block", "250ms",
+		"--seed", shopSeed, "--rows", "audit.events=1000000000000", "--rows", "empty=0", "--max-block", "250ms",
 		"--pg", "16.4", "--format", "json",
 	})
 	if err != nil {
 		t.Fatalf("parseArgs: %v", err)
 	}
 
-	want := map[string]int64{"public.orders": 5, "audit.events": 1_000_000_000_000}
+	want := map[string]int64{"public.orders": 5, "audit.events": 1_000_000_000_000, "public.empty": 0}
 	if !maps.Equal(cfg.Rows, want) {
 		t.Errorf("Rows = %v, want %v", cfg.Rows, want)
 	}
@@ -109,7 +109,7 @@ func TestParseArgsErrors(t *testing.T) {
 		{"rows without a table", with("--rows", "=5"), "=5"},
 		{"rows with too many dots", with("--rows", "a.b.c=5"), "a.b.c"},
 		{"rows with an empty schema", with("--rows", ".orders=5"), ".orders"},
-		{"zero rows", with("--rows", "orders=0"), "orders=0"},
+		{"negative rows", with("--rows", "orders=-1"), "orders=-1"},
 		{"too many rows", with("--rows", "orders=1000000000001"), "1000000000001"},
 		{"unknown tx mode", with("--tx", "maybe"), "maybe"},
 		{"unknown format", with("--format", "xml"), "xml"},

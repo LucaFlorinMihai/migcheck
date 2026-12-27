@@ -43,7 +43,8 @@ block production.
 Options:
   --schema file     the schema before the migration (required)
   --seed file       SQL that fills the tables; :rows is the number of rows
-  --rows table=N    size of a table in production, repeatable (default 10000000)
+  --rows table=N    rows of a table in production, 0 or more, repeatable
+                    (default 10000000)
   --tx single|none  run the file in one transaction or statement by statement
                     (default single)
   --max-block d     how long reads or writes may be blocked (default 1s)
@@ -187,8 +188,8 @@ func addRows(rows map[string]int64, value string) error {
 		schema, name = "public", table
 	}
 	n, err := strconv.ParseInt(count, 10, 64)
-	if schema == "" || name == "" || strings.Contains(name, ".") || err != nil || n < 1 || n > maxRows {
-		return fmt.Errorf("want table=N or schema.table=N with N from 1 to %d", int64(maxRows))
+	if schema == "" || name == "" || strings.Contains(name, ".") || err != nil || n < 0 || n > maxRows {
+		return fmt.Errorf("want table=N or schema.table=N with N from 0 to %d", int64(maxRows))
 	}
 	rows[schema+"."+name] = n
 	return nil

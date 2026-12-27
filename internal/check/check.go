@@ -60,7 +60,7 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 	if err != nil {
 		return none, err
 	}
-	names, err := namesOutsideTx(units)
+	names, anyTable, err := namesOutsideTx(units)
 	if err != nil {
 		return none, err
 	}
@@ -94,51 +94,72 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 	}
 
 	say("trial run on empty tables")
-	trial, err := measure(ctx, server, trialDB, baseDB, units)
+	state, err := serverStateAt(ctx, server)
+	if err != nil {
+		return none, err
+	}
+	trial, err := measure(ctx, server, trialDB, baseDB, units, state)
 	if err != nil {
 		return failed(cfg, err)
 	}
 	touched := slices.Concat(trial.Tables(), named)
-	slices.Sort(touched)
-	touched = slices.Compact(touched)
-	sizes, rows := plan(touched, cfg.Rows, cfg.SampleLarge)
-
-	volumes := []*volume{
-		{name: "small", rows: rows.Small},
-		{name: "large", rows: rows.Large},
+	if anyTable {
+		touched = slices.AppendSeq(touched, maps.Keys(tables))
 	}
-	small, large := volumes[0], volumes[1]
-	for _, v := range volumes {
-		say("seeding the %s volume: %d rows", v.name, v.rows)
-		if err := seed(ctx, server, v.name, cfg.Seed, v.rows); err != nil {
+	for {
+		slices.Sort(touched)
+		touched = slices.Compact(touched)
+		sizes, rows := plan(touched, cfg.Rows, cfg.SampleLarge)
+
+		small := &volume{name: "small", rows: rows.Small}
+		large := &volume{name: "large", rows: rows.Large}
+		for _, v := range []*volume{small, large} {
+			say("seeding the %s volume: %d rows", v.name, v.rows)
+			if err := seed(ctx, server, v.name, cfg.Seed, v.rows); err != nil {
+				return none, err
+			}
+			if v.loaded, err = countRows(ctx, server.DSN(v.name), touched, tables); err != nil {
+				return none, fmt.Errorf("count the seeded rows: %w", err)
+			}
+		}
+		if err := setLoaded(sizes, small.loaded, large.loaded, cfg.SampleLarge); err != nil {
 			return none, err
 		}
-		if v.loaded, err = countRows(ctx, server.DSN(v.name), touched, tables); err != nil {
-			return none, fmt.Errorf("count the seeded rows: %w", err)
-		}
-	}
-	if err := setLoaded(sizes, small.loaded, large.loaded); err != nil {
-		return none, err
-	}
 
-	for _, v := range volumes {
-		for n := range runsPerVolume {
-			say("run %d of %d on the %s volume", n+1, runsPerVolume, v.name)
-			run, err := measure(ctx, server, runDB, v.name, units)
-			if err != nil {
-				return failed(cfg, err)
+		// Read again: what the seed did to the server is not the migration's.
+		if state, err = serverStateAt(ctx, server); err != nil {
+			return none, err
+		}
+		for _, v := range []*volume{small, large} {
+			for n := range runsPerVolume {
+				say("run %d of %d on the %s volume", n+1, runsPerVolume, v.name)
+				run, err := measure(ctx, server, runDB, v.name, units, state)
+				if err != nil {
+					return failed(cfg, err)
+				}
+				v.runs = append(v.runs, run)
 			}
-			v.runs = append(v.runs, run)
+		}
+
+		// The trial run can miss a lock: it samples some, and it has no rows.
+		missed := unsized(slices.Concat(small.runs, large.runs), sizes, tables)
+		if len(missed) == 0 {
+			return estimate.Evaluate(estimate.Input{
+				Migration: cfg.Name,
+				Small:     small.runs,
+				Large:     large.runs,
+				Sizes:     sizes,
+				MaxBlock:  cfg.MaxBlock,
+			}), nil
+		}
+		say("the migration also locks %s: measuring again", strings.Join(missed, ", "))
+		touched = append(touched, missed...)
+		for _, v := range []*volume{small, large} {
+			if err := server.DropDB(ctx, v.name); err != nil {
+				return none, err
+			}
 		}
 	}
-
-	return estimate.Evaluate(estimate.Input{
-		Migration: cfg.Name,
-		Small:     small.runs,
-		Large:     large.runs,
-		Sizes:     sizes,
-		MaxBlock:  cfg.MaxBlock,
-	}), nil
 }
 
 // volume is one of the two amounts of data that the migration is measured at.
@@ -184,26 +205,58 @@ func seed(ctx context.Context, server *pg.Server, db, sql string, rows int64) er
 }
 
 // setLoaded sets the small and large sizes of each table to the rows that were
-// loaded. It rejects a table that did not grow and is smaller than in
-// production: every duration would look constant.
-func setLoaded(sizes map[string]estimate.Sizes, small, large map[string]int64) error {
+// loaded. It rejects a table that is not well sampled.
+func setLoaded(sizes map[string]estimate.Sizes, small, large map[string]int64, sampleLarge int64) error {
 	for _, table := range slices.Sorted(maps.Keys(sizes)) {
 		size := sizes[table]
 		size.Small, size.Large = small[table], large[table]
-		if size.Small == size.Large && size.Large < size.Prod {
-			return fmt.Errorf("the seed loaded %d rows into %s at both volumes, fewer than its %d rows in production, "+
-				"so growth cannot be measured: insert :rows rows in the seed, or pass --rows %s=N with the real size of the table",
-				size.Large, table, size.Prod, strings.TrimPrefix(table, "public."))
+		if !wellSampled(size.Small, size.Large, size.Prod, sampleLarge) {
+			name := strings.TrimPrefix(table, "public.")
+			option := fmt.Sprintf("--rows %s=N with the real size of the table", name)
+			if size.Large == 0 {
+				option = fmt.Sprintf("--rows %s=0 if the table is empty in production", name)
+			}
+			return fmt.Errorf("the seed loaded %d and %d rows into %s at the small and large volumes, with %d rows in production, "+
+				"so growth cannot be measured: insert :rows rows in the seed, or pass %s",
+				size.Small, size.Large, table, size.Prod, option)
 		}
 		sizes[table] = size
 	}
 	return nil
 }
 
+// wellSampled says whether the rows loaded into a table at the two volumes show
+// how its durations grow up to prod rows. They do if the large volume reaches
+// production. Otherwise it must have at least a tenth of the rows that the tool
+// would use, and at least twice those of the small volume.
+func wellSampled(small, large, prod, sampleLarge int64) bool {
+	if large >= prod {
+		return true
+	}
+	return large >= (min(prod, sampleLarge)+9)/10 && small <= large/2
+}
+
+// unsized returns the tables of the schema that the runs lock and that have no
+// size, sorted.
+func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[string]string) []string {
+	var missing []string
+	for _, run := range runs {
+		for _, table := range run.Tables() {
+			_, sized := sizes[table]
+			// Not a table that the seed made.
+			if _, known := tables[table]; known && !sized {
+				missing = append(missing, table)
+			}
+		}
+	}
+	slices.Sort(missing)
+	return slices.Compact(missing)
+}
+
 // namesOutsideTx returns the relations named by the statements that run outside
-// a transaction. Their locks are sampled, so a short one can be missed.
-func namesOutsideTx(units []migration.Unit) ([]string, error) {
-	var names []string
+// a transaction. Their locks are sampled, so a short one can be missed. A
+// statement that names none, such as VACUUM FULL, may lock any table.
+func namesOutsideTx(units []migration.Unit) (names []string, all bool, err error) {
 	for _, u := range units {
 		if u.Tx {
 			continue
@@ -211,12 +264,13 @@ func namesOutsideTx(units []migration.Unit) ([]string, error) {
 		for _, sql := range u.Statements {
 			n, err := migration.RelationNames(sql)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			names = append(names, n...)
+			all = all || len(n) == 0
 		}
 	}
-	return names, nil
+	return names, all, nil
 }
 
 // inspect returns the tables of the database at dsn, each with its quoted name,
@@ -299,8 +353,20 @@ func countRows(ctx context.Context, dsn string, touched []string, quoted map[str
 	return counts, nil
 }
 
-// measure runs the migration on a fresh copy of template, named db.
-func measure(ctx context.Context, server *pg.Server, db, template string, units []migration.Unit) (observe.Run, error) {
+// serverStateAt reads the server-wide state of server.
+func serverStateAt(ctx context.Context, server *pg.Server) (serverState, error) {
+	conn, err := pgx.Connect(ctx, server.DSN("postgres"))
+	if err != nil {
+		return nil, fmt.Errorf("read server-wide objects: %w", err)
+	}
+	defer conn.Close(ctx)
+	return readServerState(ctx, conn)
+}
+
+// measure runs the migration on a fresh copy of template, named db, and leaves
+// the server as state says it was.
+func measure(ctx context.Context, server *pg.Server, db, template string, units []migration.Unit,
+	state serverState) (observe.Run, error) {
 	var none observe.Run
 	if err := server.CreateDB(ctx, db, template); err != nil {
 		return none, err
@@ -314,6 +380,9 @@ func measure(ctx context.Context, server *pg.Server, db, template string, units 
 		return none, err
 	}
 	if err := server.DropDB(ctx, db); err != nil {
+		return none, err
+	}
+	if err := state.restore(ctx, server.DSN("postgres")); err != nil {
 		return none, err
 	}
 	return run, nil

@@ -18,8 +18,8 @@ import (
 	"migcheck/internal/migration"
 )
 
-// RowLocks is the Lock.Mode that says that UPDATE, DELETE or MERGE changed
-// rows, which stay locked until the transaction ends.
+// RowLocks is the Lock.Mode that says that rows of the table were updated or
+// deleted, by whatever statement. They stay locked until the transaction ends.
 const RowLocks = "RowLocks"
 
 // closeTimeout bounds closing a connection, which happens even after the
@@ -198,13 +198,23 @@ type observer struct {
 // rolled back when Migrate closes the connection.
 func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit, error) {
 	unit := Unit{Tx: true}
-	if _, _, err := o.execute(ctx, "BEGIN"); err != nil {
+	if _, err := o.execute(ctx, "BEGIN"); err != nil {
 		return unit, fmt.Errorf("begin: %w", err)
 	}
 	seen := map[lockKey]bool{}
 	rowLocked := map[uint32]bool{}
+	// The row counters can still hold the changes of an earlier transaction, so
+	// they are compared with the ones of this transaction before it changed rows.
+	var baseline map[uint32]tableState
 	for _, sql := range statements {
-		tag, duration, err := o.execute(ctx, sql)
+		// SET changes no rows, and SET TRANSACTION must come before any query.
+		if baseline == nil && !isSet(sql) {
+			var err error
+			if baseline, err = o.readTables(ctx); err != nil {
+				return unit, err
+			}
+		}
+		duration, err := o.execute(ctx, sql)
 		if err != nil {
 			return unit, statementError(ctx, sql, err)
 		}
@@ -221,22 +231,20 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 				s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode})
 			}
 		}
-		if changedRows(tag) {
-			for _, k := range held {
-				if k.mode == "RowExclusiveLock" && !rowLocked[k.table] {
-					rowLocked[k.table] = true
-					s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: RowLocks})
-				}
-			}
-		}
-
-		if s.Rewritten, err = o.rewritten(ctx); err != nil {
+		states, err := o.readTables(ctx)
+		if err != nil {
 			return unit, err
+		}
+		s.Rewritten = o.rewritten(states)
+		if baseline != nil {
+			for _, name := range o.changed(states, baseline, rowLocked) {
+				s.Locks = append(s.Locks, Lock{Table: name, Mode: RowLocks})
+			}
 		}
 		unit.Statements = append(unit.Statements, s)
 	}
 
-	_, duration, err := o.execute(ctx, "COMMIT")
+	duration, err := o.execute(ctx, "COMMIT")
 	if err != nil {
 		return unit, statementError(ctx, "COMMIT", err)
 	}
@@ -253,7 +261,7 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 	pid := o.conn.PgConn().PID()
 	for _, sql := range statements {
 		sampler := startSampler(func() ([]lockKey, error) { return readLocks(ctx, o.monitor, pid) })
-		_, duration, err := o.execute(ctx, sql)
+		duration, err := o.execute(ctx, sql)
 		held, sampleErr := sampler.finish()
 		if err != nil {
 			return unit, statementError(ctx, sql, err)
@@ -266,24 +274,21 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 		for _, k := range o.tracked(slices.Collect(maps.Keys(held))) {
 			s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode, Held: held[k]})
 		}
-		if s.Rewritten, err = o.rewritten(ctx); err != nil {
+		states, err := o.readTables(ctx)
+		if err != nil {
 			return unit, err
 		}
+		s.Rewritten = o.rewritten(states)
 		unit.Statements = append(unit.Statements, s)
 	}
 	return unit, nil
 }
 
 // execute runs sql as it is, with the simple query protocol, and measures it.
-func (o *observer) execute(ctx context.Context, sql string) (pgconn.CommandTag, time.Duration, error) {
+func (o *observer) execute(ctx context.Context, sql string) (time.Duration, error) {
 	start := time.Now()
-	results, err := o.conn.PgConn().Exec(ctx, sql).ReadAll()
-	duration := time.Since(start)
-	var tag pgconn.CommandTag
-	if n := len(results); n > 0 {
-		tag = results[n-1].CommandTag
-	}
-	return tag, duration, err
+	_, err := o.conn.PgConn().Exec(ctx, sql).ReadAll()
+	return time.Since(start), err
 }
 
 // tracked returns the locks that are on tables of the snapshot, sorted by table
@@ -296,35 +301,67 @@ func (o *observer) tracked(locks []lockKey) []lockKey {
 	return locks
 }
 
-// rewritten returns the tables whose filenode changed since the last call.
-// Dropped tables have no filenode left and are not reported.
-func (o *observer) rewritten(ctx context.Context) ([]string, error) {
+// tableState is what the migration's connection sees of a table.
+type tableState struct {
+	filenode uint32
+	// changed counts the rows updated or deleted, at least since the
+	// transaction began.
+	changed int64
+}
+
+// readTables returns the state of the tables that exist now, by oid.
+func (o *observer) readTables(ctx context.Context) (map[uint32]tableState, error) {
 	rows, err := o.conn.Query(ctx, `
-		SELECT oid, COALESCE(pg_catalog.pg_relation_filenode(oid), 0)
+		SELECT oid, COALESCE(pg_catalog.pg_relation_filenode(oid), 0),
+			pg_catalog.pg_stat_get_xact_tuples_updated(oid) + pg_catalog.pg_stat_get_xact_tuples_deleted(oid)
 		FROM pg_catalog.pg_class WHERE relkind IN ('r', 'p')`)
 	if err != nil {
-		return nil, fmt.Errorf("read filenodes: %w", err)
+		return nil, fmt.Errorf("read tables: %w", err)
 	}
-	var names []string
-	var oid, filenode uint32
-	_, err = pgx.ForEachRow(rows, []any{&oid, &filenode}, func() error {
-		if t := o.tables[oid]; t != nil && t.filenode != filenode {
-			t.filenode = filenode
-			names = append(names, t.name)
-		}
+	states := map[uint32]tableState{}
+	var oid uint32
+	var state tableState
+	_, err = pgx.ForEachRow(rows, []any{&oid, &state.filenode, &state.changed}, func() error {
+		states[oid] = state
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read filenodes: %w", err)
+		return nil, fmt.Errorf("read tables: %w", err)
 	}
-	slices.Sort(names)
-	return names, nil
+	return states, nil
 }
 
-// changedRows reports whether a statement locked rows that it changed.
-func changedRows(tag pgconn.CommandTag) bool {
-	// CommandTag has no method for MERGE.
-	return (tag.Update() || tag.Delete() || strings.HasPrefix(tag.String(), "MERGE ")) && tag.RowsAffected() > 0
+// rewritten returns the tables whose filenode changed since the last call.
+// Dropped tables have no filenode left and are not reported.
+func (o *observer) rewritten(states map[uint32]tableState) []string {
+	var names []string
+	for oid, state := range states {
+		if t := o.tables[oid]; t != nil && t.filenode != state.filenode {
+			t.filenode = state.filenode
+			names = append(names, t.name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// changed returns the tables that have more rows changed than in baseline and
+// are not in reported, to which it adds them.
+func (o *observer) changed(states, baseline map[uint32]tableState, reported map[uint32]bool) []string {
+	var names []string
+	for oid, state := range states {
+		if t := o.tables[oid]; t != nil && !reported[oid] && state.changed > baseline[oid].changed {
+			reported[oid] = true
+			names = append(names, t.name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// isSet reports whether sql, which starts with its first keyword, is a SET.
+func isSet(sql string) bool {
+	return len(sql) >= 3 && strings.EqualFold(sql[:3], "SET")
 }
 
 // statementError says whether the migration or the measuring is to blame for

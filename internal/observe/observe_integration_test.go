@@ -28,6 +28,10 @@ CREATE TABLE t (id int PRIMARY KEY, v text);
 INSERT INTO t SELECT g, 'v' FROM generate_series(1, 250000) g;
 CREATE TABLE other (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
 INSERT INTO other VALUES (1);
+CREATE TABLE parent (id int PRIMARY KEY);
+CREATE TABLE child (parent int REFERENCES parent ON DELETE CASCADE);
+INSERT INTO parent VALUES (1);
+INSERT INTO child VALUES (1);
 `
 
 var (
@@ -230,10 +234,69 @@ func TestRowLocks(t *testing.T) {
 	s := run.Units[0].Statements
 	wantLocks(t, s[0], "public.t RowExclusiveLock")
 	wantLocks(t, s[1], "public.other RowExclusiveLock")
-	// The transaction holds RowExclusiveLock on both tables when rows change.
-	wantLocks(t, s[2], "public.other RowLocks", "public.t RowLocks")
+	// Only t had rows changed: other was only inserted into.
+	wantLocks(t, s[2], "public.t RowLocks")
 	wantLocks(t, s[3])
 	wantLock(t, run.Units[1].Statements[0], "public.t RowLocks")
+}
+
+// rowLocks lists the tables that got RowLocks in s.
+func rowLocks(s Statement) []string {
+	var tables []string
+	for _, l := range s.Locks {
+		if l.Mode == RowLocks {
+			tables = append(tables, l.Table)
+		}
+	}
+	return tables
+}
+
+func TestRowLocksWhateverTheStatement(t *testing.T) {
+	for name, test := range map[string]struct {
+		sql  string
+		want []string
+	}{
+		"DO block":            {"DO $$ BEGIN UPDATE t SET v = 'x'; END $$", []string{"public.t"}},
+		"data-modifying CTE":  {"WITH u AS (UPDATE t SET v = 'x' RETURNING id) SELECT count(*) FROM u", []string{"public.t"}},
+		"upsert that updates": {"INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = 'x'", []string{"public.t"}},
+		"upsert that inserts": {"INSERT INTO t VALUES (0, 'x') ON CONFLICT (id) DO UPDATE SET v = 'x'", nil},
+		"plain insert":        {"INSERT INTO t VALUES (0, 'x')", nil},
+		"cascading delete":    {"DELETE FROM parent", []string{"public.child", "public.parent"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := migrate(t, inTx(test.sql))
+
+			if got := rowLocks(run.Units[0].Statements[0]); !slices.Equal(got, test.want) {
+				t.Errorf("RowLocks on %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// Postgres may still count the rows that an earlier transaction of the same
+// connection changed. It does so for about a second, so the first one is small.
+func TestRowLocksPerTransaction(t *testing.T) {
+	run := migrate(t,
+		inTx("UPDATE t SET v = 'x' WHERE id = 2"),
+		inTx("INSERT INTO t VALUES (0, 'x')"),
+		inTx("UPDATE t SET v = 'y' WHERE id = 1"),
+	)
+
+	for i, want := range [][]string{{"public.t"}, nil, {"public.t"}} {
+		if got := rowLocks(run.Units[i].Statements[0]); !slices.Equal(got, want) {
+			t.Errorf("RowLocks of transaction %d on %q, want %q", i+1, got, want)
+		}
+	}
+}
+
+// Postgres refuses SET TRANSACTION ISOLATION LEVEL after a query, so nothing
+// may be read before it.
+func TestSetTransactionFirst(t *testing.T) {
+	run := migrate(t, inTx("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "UPDATE t SET v = 'x'"))
+
+	if got := rowLocks(run.Units[0].Statements[1]); !slices.Equal(got, []string{"public.t"}) {
+		t.Errorf("RowLocks on %q, want public.t", got)
+	}
 }
 
 func TestSessionSettingsPersist(t *testing.T) {

@@ -186,3 +186,17 @@ func TestLocksAreUnitedAcrossRuns(t *testing.T) {
 		t.Errorf("Rewritten = %q", s.Rewritten)
 	}
 }
+
+func TestIndexOnlyStatement(t *testing.T) {
+	migration := func(reindex time.Duration) []observe.Run {
+		return runs(true,
+			stmt("CREATE INDEX i ON orders (note)", time.Millisecond, lock(orders, "ShareLock")),
+			stmt("REINDEX INDEX orders_pkey", reindex))
+	}
+	r := evaluate(migration(400*time.Millisecond), migration(1600*time.Millisecond), map[string]Sizes{orders: big})
+
+	s := r.Statements[1]
+	if s.SizeTable != orders || s.Estimate != 80*time.Second {
+		t.Errorf("REINDEX = %+v, want 80s scaled by orders", s)
+	}
+}

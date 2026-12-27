@@ -128,7 +128,7 @@ func evaluateUnit(in Input, u int, unsized map[string]bool) []StatementReport {
 			Large:     median(durations(large)),
 			Sampled:   !unit.Tx,
 		}
-		report.SizeTable = largest(candidates(first.SQL, newly, locked), in.Sizes)
+		report.SizeTable = largest(candidates(first.SQL, newly, locked, in.Sizes), in.Sizes)
 		report.Sizes = in.Sizes[report.SizeTable]
 
 		// Without a table the two volumes are equal, so the model is constant.
@@ -195,25 +195,30 @@ func heldTimes(statements []observe.Statement, key observe.Lock) []time.Duration
 
 // candidates returns the tables that sql may work on: the ones it newly locks
 // and the ones it names. A name without a schema matches the locked tables with
-// that name. A statement that names none may work on any locked table.
-func candidates(sql string, newly []string, locked map[string]bool) []string {
+// that name. A statement may work on any locked table if it names nothing, or if
+// it newly locks nothing and none of its names is a known table: they can be of
+// indexes, views or tables that the migration creates.
+func candidates(sql string, newly []string, locked map[string]bool, sizes map[string]Sizes) []string {
 	// The SQL was parsed before it ran. On an error there are no names, which
 	// leaves every locked table.
 	names, _ := migration.TableNames(sql)
-	if len(names) == 0 {
-		return slices.Collect(maps.Keys(locked)) // includes newly
-	}
-	tables := slices.Clone(newly)
+	var named []string
 	for _, name := range names {
 		if strings.Contains(name, ".") {
-			tables = append(tables, name)
+			if _, sized := sizes[name]; sized || locked[name] {
+				named = append(named, name)
+			}
 			continue
 		}
 		for table := range locked {
 			if _, relation, _ := strings.Cut(table, "."); relation == name {
-				tables = append(tables, table)
+				named = append(named, table)
 			}
 		}
+	}
+	tables := slices.Concat(newly, named)
+	if len(names) == 0 || len(tables) == 0 {
+		return slices.Collect(maps.Keys(locked)) // includes newly
 	}
 	return tables
 }

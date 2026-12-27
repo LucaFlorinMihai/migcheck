@@ -30,6 +30,9 @@ const (
 	attemptTimeout = 5 * time.Second
 )
 
+// dockerRun runs "docker run". Tests replace it to make it fail.
+var dockerRun = docker
+
 // Server is a Postgres server in a throwaway container.
 type Server struct {
 	container string // ID of the container, empty once it has been removed
@@ -49,17 +52,20 @@ func Start(ctx context.Context, version string) (_ *Server, err error) {
 	}
 
 	s := &Server{password: rand.Text()}
+	// Named, so that it can be removed even if docker run does not report its ID.
+	name := "migcheck-" + strings.ToLower(rand.Text())
 	// docker run is not tied to ctx: killing the command halfway could leave a
 	// container whose ID we never learned. The image is already here, so it is quick.
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createTimeout)
 	defer cancel()
 	// The password goes through the environment to stay off the command line.
 	// The default shared memory can be too small for parallel index builds.
-	out, err := docker(runCtx, []string{"POSTGRES_PASSWORD=" + s.password}, nil,
-		"run", "-d", "--rm", "--shm-size=256m", "-p", "127.0.0.1::5432",
+	out, err := dockerRun(runCtx, []string{"POSTGRES_PASSWORD=" + s.password}, nil,
+		"run", "-d", "--rm", "--name", name, "--shm-size=256m", "-p", "127.0.0.1::5432",
 		"--label", "migcheck=1", "-e", "POSTGRES_PASSWORD", image)
 	if err != nil {
-		return nil, fmt.Errorf("start %s: %w", image, err)
+		// The container may exist all the same, and --rm only removes one that ran.
+		return nil, errors.Join(fmt.Errorf("start %s: %w", image, err), remove(name))
 	}
 	s.container = strings.TrimSpace(out)
 	defer func() {
@@ -138,13 +144,22 @@ func (s *Server) Stop() error {
 	if s.container == "" {
 		return nil
 	}
+	if err := remove(s.container); err != nil {
+		return err
+	}
+	s.container = ""
+	return nil
+}
+
+// remove removes a container by name or ID, if there is one.
+func remove(container string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
 	defer cancel()
 	// -v also removes the data volume that the image declares.
-	if _, err := docker(ctx, nil, nil, "rm", "-f", "-v", s.container); err != nil {
-		return fmt.Errorf("remove container %s: %w", s.container, err)
+	_, err := docker(ctx, nil, nil, "rm", "-f", "-v", container)
+	if err != nil && !strings.Contains(err.Error(), "No such container") {
+		return fmt.Errorf("remove container %s: %w", container, err)
 	}
-	s.container = ""
 	return nil
 }
 
@@ -214,6 +229,9 @@ func docker(ctx context.Context, env []string, stdin io.Reader, args ...string) 
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, &stdout, &stderr
 	// Do not wait forever for child processes that keep the pipes open.
 	cmd.WaitDelay = 5 * time.Second
+	// Ctrl+C must reach only this program, which then removes the container:
+	// a docker command killed halfway can leave it behind.
+	detach(cmd)
 	if err := cmd.Run(); err != nil {
 		// A command killed by ctx only reports the signal.
 		if ctx.Err() != nil {

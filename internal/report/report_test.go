@@ -368,3 +368,58 @@ func TestLockHeldNote(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkdownNames(t *testing.T) {
+	for _, test := range []struct{ name, table, shown string }{
+		{"mention", "@someorg/team", "@someorg/team"},
+		{"newline", "x\n## OK", "x ## OK"},
+		{"underscores", "__tmp__", "__tmp__"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			table := "public." + test.table
+			r := blocksResult()
+			s := &r.Statements[0]
+			s.Locks = []estimate.LockReport{
+				lock(table, "AccessExclusiveLock", 80*time.Second),
+				lock(table, observe.RowLocks, 80*time.Second),
+			}
+			s.Rewritten = []string{table, "audit.log"}
+			s.SizeTable, s.Sizes.Assumed = table, true
+			r.Warnings = []string{"no production size for table " + table}
+			got := render(t, r, "markdown")
+			wantLines(t, got,
+				"- Lock: ACCESS EXCLUSIVE on `"+test.shown+"` (blocks reads and writes)",
+				"- Lock: row locks on `"+test.shown+"` (blocks writes to the changed rows)",
+				"- Rewrite: yes (`"+test.shown+"`, `audit.log`)",
+				"- Estimate: ~80s at 50M rows (assumed, set `--rows "+test.shown+"=N`)",
+				"Warning: `no production size for table public."+test.shown+"`")
+		})
+	}
+}
+
+func TestMarkdownCodeSpans(t *testing.T) {
+	r := failsResult()
+	r.Migration = "a\r\n\t## OK\x00.sql"
+	r.Hint = "try\n## OK"
+	r.Warnings = []string{"see @someorg/team"}
+	wantLines(t, render(t, r, "markdown"),
+		"## FAILS `a ## OK .sql`",
+		"Hint: `try ## OK`",
+		"Warning: `see @someorg/team`")
+}
+
+func TestMarkdownLineEndings(t *testing.T) {
+	r := blocksResult()
+	r.Statements[0].SQL = "ALTER TABLE orders\r\n\tADD c int\r-- end"
+	got := render(t, r, "markdown")
+	wantLines(t, got, "```sql\nALTER TABLE orders\n\tADD c int\n-- end\n```")
+	if strings.Contains(got, "\r") {
+		t.Errorf("carriage return in %q", got)
+	}
+
+	r = failsResult()
+	r.FailedSQL, r.Error = "SELECT\r\n1", "ERROR: no\r\nDETAIL: none"
+	if got := render(t, r, "markdown"); strings.Contains(got, "\r") {
+		t.Errorf("carriage return in %q", got)
+	}
+}

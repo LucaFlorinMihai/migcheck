@@ -10,4 +10,4 @@ Error:
 ERROR: CREATE INDEX CONCURRENTLY cannot run inside a transaction block (SQLSTATE 25001)
 ```
 
-Hint: try --tx none
+Hint: `try --tx none`

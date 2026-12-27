@@ -58,7 +58,7 @@ func renderText(r estimate.Result) []byte {
 	} else {
 		for _, s := range r.Statements {
 			fmt.Fprintf(&b, "\n  %s\n", oneLine(s.SQL))
-			for _, d := range details(s) {
+			for _, d := range details(s, plain) {
 				line(d.label, d.value)
 			}
 		}
@@ -91,15 +91,20 @@ func oneLine(sql string) string {
 	return string(line)
 }
 
+// plain is the name format of the text report: names as they are.
+func plain(name string) string { return name }
+
 // The rest is shared by the text and Markdown reports.
 
 type detail struct{ label, value string }
 
 // details returns what a report says about a statement, apart from its SQL.
-func details(s estimate.StatementReport) []detail {
+// Everything taken from the database, which is the table names and the --rows
+// option that contains one, goes through format.
+func details(s estimate.StatementReport, format func(string) string) []detail {
 	var d []detail
 	for _, l := range s.Locks {
-		if lock := describeLock(l); lock != "" {
+		if lock := describeLock(l, format); lock != "" {
 			lock += heldNote(l, s)
 			d = append(d, detail{"Lock", lock})
 		}
@@ -107,7 +112,7 @@ func details(s estimate.StatementReport) []detail {
 	if len(d) == 0 {
 		d = append(d, detail{"Lock", "none new"})
 	}
-	d = append(d, detail{"Rewrite", rewrite(s)})
+	d = append(d, detail{"Rewrite", rewrite(s, format)})
 
 	if s.SizeTable == "" {
 		// The volumes differ only in other tables, so there is one measured time.
@@ -122,7 +127,7 @@ func details(s estimate.StatementReport) []detail {
 		formatDuration(s.Large), formatRows(s.Sizes.Large), growth)
 	estimated := fmt.Sprintf("~%s at %s rows", formatDuration(s.Estimate), formatRows(s.Sizes.Prod))
 	if s.Sizes.Assumed {
-		estimated += fmt.Sprintf(" (assumed, set --rows %s=N)", shortName(s.SizeTable))
+		estimated += fmt.Sprintf(" (assumed, set %s)", format("--rows "+shortName(s.SizeTable)+"=N"))
 	}
 	return append(d, detail{"Measured", measured}, detail{"Estimate", estimated})
 }
@@ -151,9 +156,9 @@ var lockNames = map[string]string{
 }
 
 // describeLock returns what a report says about l, or "" if it leaves it out.
-func describeLock(l estimate.LockReport) string {
+func describeLock(l estimate.LockReport, format func(string) string) string {
 	if l.Mode == observe.RowLocks {
-		return fmt.Sprintf("row locks on %s (blocks writes to the changed rows)", shortName(l.Table))
+		return fmt.Sprintf("row locks on %s (blocks writes to the changed rows)", format(shortName(l.Table)))
 	}
 	name, ok := lockNames[l.Mode]
 	if !ok {
@@ -166,12 +171,12 @@ func describeLock(l estimate.LockReport) string {
 	case l.BlocksWrites:
 		effect = "writes"
 	}
-	return fmt.Sprintf("%s on %s (blocks %s)", name, shortName(l.Table), effect)
+	return fmt.Sprintf("%s on %s (blocks %s)", name, format(shortName(l.Table)), effect)
 }
 
 // rewrite says whether s rewrites tables, and names them unless it is only the
 // one that the sizes belong to.
-func rewrite(s estimate.StatementReport) string {
+func rewrite(s estimate.StatementReport, format func(string) string) string {
 	if len(s.Rewritten) == 0 {
 		return "no"
 	}
@@ -180,7 +185,7 @@ func rewrite(s estimate.StatementReport) string {
 	}
 	names := make([]string, len(s.Rewritten))
 	for i, table := range s.Rewritten {
-		names[i] = shortName(table)
+		names[i] = format(shortName(table))
 	}
 	return "yes (" + strings.Join(names, ", ") + ")"
 }

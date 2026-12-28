@@ -170,14 +170,7 @@ type table struct {
 	view         bool   // or a materialized view
 	materialized bool   // a materialized view
 	filenode     uint32 // as of the last statement; not kept for views
-	scans        int64  // as of the last statement; kept only for materialized views
 }
-
-// scansOf counts the scans of the relation c and its indexes since the database
-// was made, those of the open transaction included.
-const scansOf = `(pg_catalog.pg_stat_get_numscans(c.oid) + pg_catalog.pg_stat_get_xact_numscans(c.oid) + COALESCE((
-		SELECT pg_catalog.sum(pg_catalog.pg_stat_get_numscans(i.indexrelid) + pg_catalog.pg_stat_get_xact_numscans(i.indexrelid))
-		FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid), 0))::bigint`
 
 // snapshot lists the tables and views by oid. Locks are matched against this
 // list and not against the catalog of the moment, so that dropped tables are
@@ -185,7 +178,7 @@ const scansOf = `(pg_catalog.pg_stat_get_numscans(c.oid) + pg_catalog.pg_stat_ge
 func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	rows, err := conn.Query(ctx, `
 		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'), c.relkind = 'm',
-			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0), `+scansOf+`
+			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
@@ -196,9 +189,8 @@ func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	var oid, filenode uint32
 	var name string
 	var view, materialized bool
-	var scans int64
-	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode, &scans}, func() error {
-		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode, scans: scans}
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode}, func() error {
+		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode}
 		return nil
 	})
 	return tables, err
@@ -228,6 +220,9 @@ type observer struct {
 	conn    *pgx.Conn // runs the migration
 	monitor *pgx.Conn
 	tables  map[uint32]*table // and views, by oid
+	// views are the materialized views by oid, as of the last statement or, if
+	// there is none, the start of the unit.
+	views map[uint32]viewState
 }
 
 // inTransaction runs statements in one transaction. A failed transaction is
@@ -250,6 +245,9 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 				return unit, err
 			}
 			previous = baseline
+			if err = o.readViews(ctx, nil); err != nil {
+				return unit, err
+			}
 		}
 		duration, err := o.execute(ctx, sql)
 		if err != nil {
@@ -310,6 +308,9 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 	pid := o.conn.PgConn().PID()
 	previous, err := o.readTables(ctx)
 	if err != nil {
+		return unit, err
+	}
+	if err := o.readViews(ctx, nil); err != nil {
 		return unit, err
 	}
 	for _, sql := range statements {
@@ -413,40 +414,64 @@ func (o *observer) viewRows(ctx context.Context, s Statement) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := o.conn.Query(ctx, `
-		SELECT c.oid, `+scansOf+`, EXISTS (
-			SELECT FROM pg_catalog.unnest($1::text[]) name WHERE pg_catalog.to_regclass(name) = c.oid)
-		FROM pg_catalog.pg_class c WHERE c.relkind = 'm'`, names)
-	if err != nil {
-		return nil, fmt.Errorf("read materialized views: %w", err)
+	previous := o.views
+	if err := o.readViews(ctx, names); err != nil {
+		return nil, err
 	}
 	var views []string
-	var oid uint32
-	var scans int64
-	var named bool
-	_, err = pgx.ForEachRow(rows, []any{&oid, &scans, &named}, func() error {
+	for oid, state := range o.views {
 		t := o.tables[oid]
 		if t == nil { // made by the migration
-			return nil
+			continue
 		}
 		locked := func(mode string) bool {
 			return slices.ContainsFunc(s.Locks, func(l Lock) bool { return l.Table == t.name && l.Mode == mode })
 		}
-		read := scans > t.scans || work.Query && locked("AccessShareLock")
-		t.scans = scans
+		read := state.scans > previous[oid].scans || work.Query && locked("AccessShareLock")
 		// Only a refresh takes this lock. It scans the view that it fills to index
 		// it and, if it is concurrent, which RowExclusiveLock shows, to compare.
 		filled := locked("ExclusiveLock") && (!locked("AccessShareLock") || locked("RowExclusiveLock"))
-		if named || work.Every || read && !filled {
+		if state.named || work.Every || read && !filled {
 			views = append(views, t.name)
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read materialized views: %w", err)
 	}
 	slices.Sort(views)
 	return views, nil
+}
+
+// viewState is what the migration's connection sees of a materialized view.
+type viewState struct {
+	scans int64 // of it and its indexes since the database was made
+	named bool  // by one of the names given to readViews
+}
+
+// readViews sets o.views to the materialized views that exist now. A unit has to
+// start with it: Postgres reads its counters once per transaction, so the scans
+// that the parallel workers of a transaction made can show only after it.
+func (o *observer) readViews(ctx context.Context, names []string) error {
+	rows, err := o.conn.Query(ctx, `
+		SELECT c.oid,
+			(pg_catalog.pg_stat_get_numscans(c.oid) + pg_catalog.pg_stat_get_xact_numscans(c.oid) + COALESCE((
+				SELECT pg_catalog.sum(pg_catalog.pg_stat_get_numscans(i.indexrelid)
+					+ pg_catalog.pg_stat_get_xact_numscans(i.indexrelid))
+				FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid), 0))::bigint,
+			EXISTS (SELECT FROM pg_catalog.unnest($1::text[]) name WHERE pg_catalog.to_regclass(name) = c.oid)
+		FROM pg_catalog.pg_class c WHERE c.relkind = 'm'`, names)
+	if err != nil {
+		return fmt.Errorf("read materialized views: %w", err)
+	}
+	views := map[uint32]viewState{}
+	var oid uint32
+	var state viewState
+	_, err = pgx.ForEachRow(rows, []any{&oid, &state.scans, &state.named}, func() error {
+		views[oid] = state
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("read materialized views: %w", err)
+	}
+	o.views = views
+	return nil
 }
 
 // lock returns the Lock for k, which is on a table or view of the snapshot.

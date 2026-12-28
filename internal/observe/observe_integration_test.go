@@ -297,6 +297,27 @@ func TestViewRows(t *testing.T) {
 	}
 }
 
+// The scans of parallel workers can show only after the COMMIT, and are not those
+// of the next transaction.
+func TestViewRowsOfNextUnit(t *testing.T) {
+	run := migrate(t,
+		inTx("ALTER MATERIALIZED VIEW parent_ids SET (parallel_workers = 2)"),
+		// Not the first statement: Postgres reads its counters once per transaction.
+		inTx("CREATE TABLE refresh_log (at int)", "REFRESH MATERIALIZED VIEW parent_ids"),
+		inTx("ALTER TABLE t ADD c int"),
+		inTx("CREATE TABLE other_log (at int)", "REFRESH MATERIALIZED VIEW parent_ids"),
+		outsideTx("VACUUM t"),
+	)
+
+	for _, unit := range run.Units {
+		for _, s := range unit.Statements {
+			if len(s.ViewRows) != 0 {
+				t.Errorf("ViewRows of %q = %q, want none", s.SQL, s.ViewRows)
+			}
+		}
+	}
+}
+
 func TestConcurrently(t *testing.T) {
 	run := migrate(t, outsideTx("CREATE INDEX CONCURRENTLY i ON t(v)"))
 

@@ -186,9 +186,9 @@ commit pr
 merge_checkout
 run
 equal "$(ran 1) $(ran 2) $(ran 3)" './migrations/9_a.sql ./migrations/10_b.sql ./migrations/11_c.sql' 'order'
-printf 'CREATE TABLE t (id int); -- base\nRESET search_path;\nSELECT 9; -- no newline' >"$tmp/want"
+printf 'CREATE TABLE t (id int); -- base\n;\nRESET search_path;\nSELECT 9; -- no newline' >"$tmp/want"
 same "$log/2.schema" "$tmp/want"
-printf '\nRESET search_path;\nSELECT 10;\n' >>"$tmp/want"
+printf '\n;\nRESET search_path;\nSELECT 10;\n' >>"$tmp/want"
 same "$log/3.schema" "$tmp/want"
 
 new_repo "UTF-16 and byte order marks become UTF-8"
@@ -206,7 +206,7 @@ run
 equal "$code" 0 'exit code'
 printf 'CREATE TABLE café (id int);\r\n' >"$tmp/want"
 same "$log/1.schema" "$tmp/want"
-printf '\nRESET search_path;\nSELECT 1;\r\n\nRESET search_path;\nSELECT 2;\n' >>"$tmp/want"
+printf '\n;\nRESET search_path;\nSELECT 1;\r\n\n;\nRESET search_path;\nSELECT 2;\n' >>"$tmp/want"
 same "$log/3.schema" "$tmp/want"
 
 new_repo "renamed and similar files are still checked"
@@ -418,7 +418,8 @@ check="no new migrations, old comment"
 run FAKE_COMMENT=41
 equal "$code" 0 'exit code'
 has "$log/gh.calls" '--method PATCH repos/acme/shop/issues/comments/41 '
-has "$log/gh.body" 'no longer adds migrations'
+has "$log/gh.body" 'adds no new migrations'
+has "$tmp/summary" 'This pull request adds no new migrations.'
 equal "$(head -n 1 "$log/gh.body")" '<!-- migcheck -->' 'first line of the comment'
 
 check="pattern that matches nothing"

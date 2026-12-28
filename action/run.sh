@@ -201,7 +201,7 @@ find_added
 
 if [ ${#added[@]} -eq 0 ]; then
 	status=0
-	printf '%s\nThis pull request no longer adds migrations.\n' "$marker" >"$report"
+	printf '%s\nThis pull request adds no new migrations.\n' "$marker" >"$report"
 	publish "$report" update
 	exit
 fi
@@ -216,9 +216,11 @@ worst=0
 echo "$marker" >"$report"
 for file in "${added[@]}"; do
 	check_one "$file" "$work/schema.sql"
-	# The next migration runs on the schema that has this one. A RESET, because
-	# a schema or migration may leave search_path changed.
-	printf '\nRESET search_path;\n' >>"$work/schema.sql"
+	# The next migration runs on the schema that has this one. The lone ";" ends
+	# a last statement that has none, which psql would otherwise join with what
+	# follows. A RESET, because a schema or migration may leave search_path
+	# changed.
+	printf '\n;\nRESET search_path;\n' >>"$work/schema.sql"
 	plain_utf8 "./$file" >>"$work/schema.sql" || die "cannot convert './$file' to UTF-8."
 done
 

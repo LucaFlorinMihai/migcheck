@@ -52,4 +52,4 @@ runs:
         MIGCHECK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         MIGCHECK_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         MIGCHECK_PR: ${{ github.event.pull_request.number }}
-      run: MIGCHECK_BIN="$RUNNER_TEMP/migcheck-bin/migcheck" bash "$GITHUB_ACTION_PATH/action/run.sh"
+      run: MIGCHECK_BIN="$RUNNER_TEMP/migcheck-bin/migcheck" exec bash "$GITHUB_ACTION_PATH/action/run.sh"

@@ -37,6 +37,13 @@ case $content in
 	printf 'migcheck: load the schema: ```\nsyntax error near ````\n' >&2
 	exit 2 ;;
 *FAKE:crash*) echo 'panic: boom' >&2; exit 3 ;;
+*FAKE:sleep*)
+	# Like migcheck, it needs a moment to remove its container when stopped.
+	sleep 60 &
+	nap=$!
+	trap 'kill $nap; echo "::error::said while stopping" >&2; sleep 2; : >"$FAKE_LOG/cleaned"; exit 2' TERM
+	: >"$FAKE_LOG/sleeping"
+	wait $nap ;;
 *FAKE:long*)
 	printf '## OK `%s`\n' "$name"
 	for ((i = 0; i < 7000; i++)); do echo "line $i é"; done ;;
@@ -44,15 +51,51 @@ case $content in
 esac
 FAKE
 
-# The fake gh keeps its calls and the bodies it is sent.
+# The fake gh keeps its calls and holds the comments of the pull request, one
+# directory each. It answers by the kind of call; in place of jq it applies the
+# parts of the filter that run.sh relies on.
 cat >"$tmp/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_LOG/gh.calls"
 printf '%s\n' "${GH_TOKEN-}" >>"$FAKE_LOG/gh.tokens"
 if [ -n "${FAKE_GH_FAIL-}" ]; then echo 'HTTP 403' >&2; exit 1; fi
+
+# list MINE prints the IDs of the comments that start with the marker of the
+# filter, with MINE=1 only those of the token's user.
+list() {
+	local marker=${filter#*'startswith("'} comment
+	marker=${marker%%'")'*}
+	for comment in "$FAKE_SERVER"/*; do
+		[ -d "$comment" ] || continue
+		[[ $(<"$comment/body") == "$marker"* ]] || continue
+		if [ "$1" = 1 ] && [ "$(<"$comment/author")" != me ]; then continue; fi
+		echo "${comment##*/}"
+	done
+}
+filter= path= prev=
+for arg in "$@"; do
+	if [ "$prev" = --jq ]; then filter=$arg; fi
+	if [[ $arg == repos/* ]]; then path=$arg; fi
+	prev=$arg
+done
+
 case $* in
-*"--method "*) cat >"$FAKE_LOG/gh.body" ;;
-*) if [ -n "${FAKE_COMMENT-}" ]; then printf '%s\n' "$FAKE_COMMENT" 99; fi ;;
+*'--method POST '*)
+	n=5000000001
+	while [ -e "$FAKE_SERVER/$n" ]; do n=$((n + 1)); done
+	mkdir -p "$FAKE_SERVER/$n"
+	echo me >"$FAKE_SERVER/$n/author"
+	cat >"$FAKE_LOG/gh.body"
+	cp "$FAKE_LOG/gh.body" "$FAKE_SERVER/$n/body" ;;
+*'--method PATCH '*)
+	cat >"$FAKE_LOG/gh.body"
+	cp "$FAKE_LOG/gh.body" "$FAKE_SERVER/${path##*/}/body" ;;
+'api graphql '*)
+	if [[ $filter == *.viewerDidAuthor* ]]; then list 1; else list 0; fi ;;
+*/pulls/*)
+	if [ -n "${FAKE_HEAD_FAIL-}" ]; then echo 'HTTP 502' >&2; exit 1; fi
+	echo "${FAKE_HEAD-$MIGCHECK_HEAD_SHA}" ;;
+*) list 0 ;;
 esac
 FAKE
 chmod +x "$tmp/bin/migcheck" "$tmp/bin/gh"
@@ -90,6 +133,7 @@ commit() {
 new_repo() {
 	check=$1
 	repo=$tmp/repos/${check//[^a-z0-9]/_}
+	rm -rf "$tmp/server"
 	git init -q -b main "$repo"
 	put db/schema.sql 'CREATE TABLE t (id int); -- base'
 	put migrations/1_init.sql 'CREATE TABLE t (id int);\n'
@@ -106,23 +150,53 @@ merge_checkout() {
 	git -C "$repo" merge -q --no-ff -m merge pr
 }
 
-# run runs run.sh in $repo. The arguments are NAME=value settings that replace
-# the ones below.
-run() {
+# start runs a script in $repo in the background. The arguments are NAME=value
+# settings that replace the ones below, then the command.
+start() {
 	log=$tmp/log
 	rm -rf "$log"
-	mkdir -p "$log"
+	mkdir -p "$log" "$tmp/server"
 	: >"$tmp/summary"
-	code=0
-	(cd "$repo" && env FAKE_LOG="$log" \
+	# A background job ignores SIGINT, and bash cannot trap an ignored signal.
+	(cd "$repo" && exec env --default-signal=INT \
+		FAKE_LOG="$log" FAKE_SERVER="$tmp/server" \
 		GITHUB_EVENT_NAME=pull_request GITHUB_REPOSITORY=acme/shop \
 		GITHUB_STEP_SUMMARY="$tmp/summary" RUNNER_TEMP="$tmp/runner" \
 		MIGCHECK_BASE_SHA="$base_sha" MIGCHECK_HEAD_SHA="$head_sha" \
 		MIGCHECK_HEAD_REPO=acme/shop MIGCHECK_PR=7 MIGCHECK_TOKEN=secret-token \
 		MIGCHECK_MIGRATIONS='migrations/*.sql' MIGCHECK_SCHEMA=db/schema.sql \
 		MIGCHECK_ROWS= MIGCHECK_SEED= MIGCHECK_TX= MIGCHECK_MAX_BLOCK= MIGCHECK_PG= \
-		"$@" bash "$script") >"$tmp/out" 2>&1 || code=$?
+		"$@") >"$tmp/out" 2>&1 &
+	started=$!
 }
+finish_run() {
+	code=0
+	wait "$started" || code=$?
+}
+
+# run runs run.sh and waits for it. The arguments are settings, as for start.
+run() {
+	start "$@" bash "$script"
+	finish_run
+}
+
+# marked checks the first two lines of a report: the marker, then the commit and
+# the pattern.
+marked() {
+	local lines
+	mapfile -t lines <"$1"
+	[[ ${lines[0]} =~ ^'<!-- migcheck '[0-9]+' -->'$ ]] || fail "first line of ${1##*/}: ${lines[0]}"
+	equal "${lines[1]}" "Commit \`${head_sha:0:7}\`, migrations \`${2-migrations/*.sql}\`." "second line of ${1##*/}"
+}
+
+# comment ID AUTHOR puts a comment with the marker of the last report on the
+# fake pull request.
+comment() {
+	mkdir -p "$tmp/server/$1"
+	echo "$2" >"$tmp/server/$1/author"
+	printf '%s\nan old report\n' "$marker" >"$tmp/server/$1/body"
+}
+last_marker() { head -n 1 "$tmp/summary"; }
 
 runs() {
 	local n=0
@@ -260,7 +334,7 @@ equal "$code" 2 'exit code'
 equal "$(runs)" 0 'runs of migcheck'
 has "$tmp/out" 'fetch-depth: 0'
 has "$tmp/summary" 'fetch-depth: 0'
-equal "$(head -n 1 "$tmp/summary")" '<!-- migcheck -->' 'first line of the summary'
+marked "$tmp/summary"
 repo=$tmp/repos/depth2
 git clone -q --depth 2 --branch merged "file://$full" "$repo"
 run
@@ -291,6 +365,7 @@ equal "$(runs)" 0 'runs of migcheck'
 has "$tmp/summary" 'db/new.sql'
 has "$tmp/summary" 'base commit'
 has "$log/gh.body" 'base commit'
+marked "$log/gh.body"
 
 new_repo "highest exit code, report written and posted"
 put migrations/2_ok.sql 'SELECT 1;\n'
@@ -301,10 +376,16 @@ run
 equal "$code" 1 'exit code'
 has "$tmp/summary" '## OK `2_ok.sql`'
 has "$tmp/summary" '## BLOCKS `3_blocks.sql`'
-equal "$(head -n 1 "$tmp/summary")" '<!-- migcheck -->' 'first line of the summary'
+marked "$tmp/summary"
 same "$log/gh.body" "$tmp/summary"
-has "$log/gh.calls" 'api --paginate repos/acme/shop/issues/7/comments'
-has "$log/gh.calls" 'startswith("<!-- migcheck -->")'
+has "$log/gh.calls" 'api graphql --paginate'
+has "$log/gh.calls" 'comments(first: 100, after: $endCursor)'
+has "$log/gh.calls" 'pageInfo { hasNextPage endCursor }'
+has "$log/gh.calls" '-F number=7'
+has "$log/gh.calls" 'select(.viewerDidAuthor and'
+has "$log/gh.calls" '.fullDatabaseId'
+lacks "$log/gh.calls" databaseId' '
+has "$log/gh.calls" 'repos/acme/shop/pulls/7 --jq .head.sha'
 has "$log/gh.calls" '--method POST repos/acme/shop/issues/7/comments'
 lacks "$log/gh.calls" PATCH
 equal "$(sort -u "$log/gh.tokens")" secret-token 'token of gh'
@@ -362,9 +443,13 @@ new_repo "comment is updated, not repeated"
 put migrations/2_blocks.sql '-- FAKE:blocks\n'
 commit pr
 merge_checkout
-run FAKE_COMMENT=41
+run
+marker=$(last_marker)
+rm -rf "$tmp/server"
+comment 5000000041 me
+run
 equal "$code" 1 'exit code'
-has "$log/gh.calls" '--method PATCH repos/acme/shop/issues/comments/41 '
+has "$log/gh.calls" '--method PATCH repos/acme/shop/issues/comments/5000000041 '
 lacks "$log/gh.calls" POST
 has "$log/gh.body" '## BLOCKS'
 
@@ -390,7 +475,7 @@ run
 equal "$code" 2 'exit code'
 has "$tmp/summary" '## BLOCKS `2_blocks.sql`'
 has "$tmp/summary" "cannot convert './migrations/3_bad.sql' to UTF-8"
-equal "$(head -n 1 "$tmp/summary")" '<!-- migcheck -->' 'first line of the summary'
+marked "$tmp/summary"
 
 new_repo "long report"
 put migrations/2_long.sql '-- FAKE:long\n'
@@ -400,7 +485,7 @@ run
 equal "$code" 0 'exit code'
 [ "$(wc -c <"$tmp/summary")" -gt 65536 ] || fail 'the summary is cut'
 [ "$(wc -c <"$log/gh.body")" -le 65536 ] || fail 'the comment is too long'
-equal "$(head -n 1 "$log/gh.body")" '<!-- migcheck -->' 'first line of the comment'
+marked "$log/gh.body"
 has "$log/gh.body" 'job summary'
 iconv -f UTF-8 -t UTF-8 "$log/gh.body" >/dev/null || fail 'the comment is not UTF-8'
 
@@ -415,17 +500,148 @@ lacks "$log/gh.calls" '--method'
 lacks "$tmp/out" '::warning::'
 
 check="no new migrations, old comment"
-run FAKE_COMMENT=41
+marked "$tmp/summary"
+marker=$(last_marker)
+comment 41 me
+run
 equal "$code" 0 'exit code'
 has "$log/gh.calls" '--method PATCH repos/acme/shop/issues/comments/41 '
 has "$log/gh.body" 'adds no new migrations'
 has "$tmp/summary" 'This pull request adds no new migrations.'
-equal "$(head -n 1 "$log/gh.body")" '<!-- migcheck -->' 'first line of the comment'
+marked "$log/gh.body"
 
-check="pattern that matches nothing"
-run MIGCHECK_MIGRATIONS='migration/*.sql'
-equal "$code" 0 'exit code'
+new_repo "base branch checked out"
+put migrations/2_a.sql 'SELECT 1;\n'
+commit pr
+head_sha=$(git -C "$repo" rev-parse pr)
+git -C "$repo" checkout -q main
+run
+equal "$code" 2 'exit code'
+equal "$(runs)" 0 'runs of migcheck'
+lacks "$tmp/summary" 'adds no new migrations'
+has "$tmp/summary" 'default "ref"'
+has "$tmp/summary" 'fetch-depth: 0'
+marked "$log/gh.body"
+
+# The step of action.yml, run the way the runner runs it, gets the signals of a
+# cancelled job: SIGINT, then SIGTERM.
+new_repo "stopped by a signal"
+put migrations/2_blocks.sql '-- FAKE:blocks\n'
+put migrations/3_sleep.sql '-- FAKE:sleep\n'
+commit pr
+merge_checkout
+action=${script%/action/run.sh}
+step=
+while IFS= read -r line; do
+	if [[ $line == *'run: MIGCHECK_BIN='* ]]; then step=${line#*run: }; fi
+done <"$action/action.yml"
+[ -n "$step" ] || fail 'no step in action.yml'
+echo "$step" >"$tmp/step.sh"
+mkdir -p "$tmp/runner/migcheck-bin"
+cp "$tmp/bin/migcheck" "$tmp/runner/migcheck-bin/migcheck"
+for signals in 'INT TERM' TERM; do
+	check="stopped by $signals"
+	rm -rf "$tmp/server"
+	start GITHUB_ACTION_PATH="$action" bash --noprofile --norc -eo pipefail "$tmp/step.sh"
+	for ((i = 0; i < 300; i++)); do
+		[ -e "$log/sleeping" ] && break
+		sleep 0.1
+	done
+	[ -e "$log/sleeping" ] || fail 'migcheck did not start'
+	for signal in $signals; do
+		kill -"$signal" "$started"
+		sleep 1
+	done
+	finish_run
+	equal "$code" 2 'exit code'
+	[ -e "$log/cleaned" ] || fail 'the script did not stop migcheck and wait for it'
+	has "$tmp/summary" '## BLOCKS `2_blocks.sql`'
+	has "$tmp/summary" 'cancelled or timed out'
+	marked "$tmp/summary"
+	same "$log/gh.body" "$tmp/summary"
+	out=$(<"$tmp/out")
+	token=${out##*'::stop-commands::'}
+	token=${token%%$'\n'*}
+	has "$tmp/out" "::$token::"
+	[[ ${out##*"::$token::"} != *'said while stopping'* ]] || fail 'output of migcheck after commands are on again'
+	equal "$(echo "$tmp/runner"/migcheck.*)" "$tmp/runner/migcheck.*" 'work folders left'
+done
+
+new_repo "a newer head on the pull request"
+put migrations/2_blocks.sql '-- FAKE:blocks\n'
+commit pr
+merge_checkout
+run FAKE_HEAD=0123456789012345678901234567890123456789
+equal "$code" 1 'exit code'
+lacks "$log/gh.calls" '--method'
+has "$tmp/out" '::notice::'
+has "$tmp/summary" '## BLOCKS'
+run FAKE_HEAD_FAIL=1
+equal "$code" 1 'exit code'
+lacks "$log/gh.calls" '--method'
 has "$tmp/out" '::warning::'
-has "$tmp/out" 'migration/*.sql'
+
+new_repo "a comment by someone else with our marker"
+put migrations/2_blocks.sql '-- FAKE:blocks\n'
+commit pr
+merge_checkout
+run
+marker=$(last_marker)
+rm -rf "$tmp/server"
+comment 900 stranger
+run
+has "$log/gh.calls" '--method POST '
+lacks "$log/gh.calls" PATCH
+run
+has "$log/gh.calls" '--method PATCH repos/acme/shop/issues/comments/5000000001 '
+
+new_repo "two uses on one pull request"
+git -C "$repo" checkout -q main
+put other/1.sql 'SELECT 1;\n'
+commit other
+git -C "$repo" checkout -q -B pr
+put migrations/2_blocks.sql '-- FAKE:blocks\n'
+commit pr
+merge_checkout
+run
+marker=$(last_marker)
+run MIGCHECK_MIGRATIONS='other/*.sql'
+equal "$code" 0 'exit code'
+lacks "$log/gh.calls" '--method'
+[ "$(last_marker)" != "$marker" ] || fail 'the same marker for other migrations'
+run MIGCHECK_PG=16
+has "$log/gh.calls" '--method POST '
+[ "$(last_marker)" != "$marker" ] || fail 'the same marker for another pg'
+run MIGCHECK_SCHEMA=migrations/1_init.sql
+[ "$(last_marker)" != "$marker" ] || fail 'the same marker for another schema'
+
+new_repo "a pattern that matches nothing"
+put migrations/2_a.sql 'SELECT 1;\n'
+commit pr
+merge_checkout
+for pattern in 'migration/*.sql' 'migrations/*.{sql,psql}' '' $' \n'; do
+	check="pattern '$pattern'"
+	run MIGCHECK_MIGRATIONS="$pattern"
+	equal "$code" 2 'exit code'
+	equal "$(runs)" 0 'runs of migcheck'
+	lacks "$tmp/summary" 'adds no new migrations'
+	has "$tmp/summary" 'git glob from the root of the repository'
+	has "$tmp/summary" '{a,b}'
+done
+run MIGCHECK_MIGRATIONS='migration/*.sql'
+has "$tmp/summary" "'migration/*.sql'"
+check="pattern with a trailing newline"
+run MIGCHECK_MIGRATIONS=$'migrations/*.sql\n'
+equal "$code" 0 'exit code'
+equal "$(runs)" 1 'runs of migcheck'
+marked "$tmp/summary"
+
+new_repo "all migrations deleted"
+rm "$repo/migrations/1_init.sql"
+commit pr
+merge_checkout
+run
+equal "$code" 0 'exit code'
+has "$tmp/summary" 'adds no new migrations'
 
 echo 'PASS'

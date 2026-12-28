@@ -244,8 +244,9 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		model := Fit(report.Sizes.Small, report.Sizes.Large, durations(small), durations(large))
 		report.Estimate = model.At(report.Sizes.Prod)
 		report.Grows = model.Grows
+		rewrites := len(report.Rewritten) > 0
 		// Runs are only ever late, so the fastest large one bounds the time there.
-		report.worst = max(report.Estimate, worstCase(slices.Min(durations(large)), report.Sizes))
+		report.worst = max(model.withMargin(report.Sizes, rewrites), worstCase(slices.Min(durations(large)), report.Sizes))
 
 		for _, key := range slices.SortedFunc(maps.Keys(modes), compareLocks) {
 			l := LockReport{Table: key.Table, View: key.View, Mode: key.Mode}
@@ -259,7 +260,7 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 						longestBlock = max(longestBlock, median(heldTimes(large, key)))
 					}
 					atLarge := slices.Min(heldAtMost(large, key))
-					worst = max(worst, l.Estimate, worstCase(atLarge, report.Sizes))
+					worst = max(worst, held.withMargin(report.Sizes, rewrites), worstCase(atLarge, report.Sizes))
 				}
 			}
 			report.Locks = append(report.Locks, l)

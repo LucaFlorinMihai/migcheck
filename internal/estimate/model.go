@@ -30,9 +30,18 @@ func SampleSizes(prod, large int64) Sizes {
 //
 // A real growth is taken for noise if the fastest runs differ by no more than
 // this, and they differ by less than the growth if every small run is late. So
-// minGrowth does not bound what a Model misses. Evaluate warns about an OK from
-// the large runs alone: see worstCase.
+// minGrowth does not bound what a Model misses. For that, Evaluate warns about an
+// OK from the large runs alone: see worstCase.
 const minGrowth = 10 * time.Millisecond
+
+// How many times its estimate a statement may take in production. The accuracy
+// test of package check measured three migrations with 10 million rows: scans
+// took up to 1.23 times their estimate, and a table rewrite up to 2.9 times. That
+// is rounded up here, but it was on one machine, so it is no bound either.
+const (
+	scanMargin    = 1.5
+	rewriteMargin = 3.0
+)
 
 // Model is how long something takes at a number of rows.
 type Model struct {
@@ -66,8 +75,9 @@ func Fit(smallRows, largeRows int64, small, large []time.Duration) Model {
 }
 
 // worstCase returns the longest that something can take in production if it took
-// at most atLarge at the large volume, because a duration grows at most in
-// proportion to the rows. It is 0 without a table to scale by.
+// at most atLarge at the large volume and grows at most in proportion to the
+// rows. It is 0 without a table to scale by. Work that grows faster can exceed
+// it: see withMargin.
 func worstCase(atLarge time.Duration, sizes Sizes) time.Duration {
 	if sizes.Large == 0 {
 		return 0
@@ -81,6 +91,22 @@ func (m Model) At(rows int64) time.Duration {
 		return m.Base
 	}
 	return max(m.Base+time.Duration(math.Round(m.PerRow*float64(rows))), 0)
+}
+
+// withMargin returns the longest that something can take in production if its
+// estimate is too low by the usual margin, which depends on whether a table is
+// rewritten. A constant gets none, so that a harmless ADD COLUMN does not look
+// uncertain sooner. Nor does a size that was measured and not extrapolated.
+func (m Model) withMargin(sizes Sizes, rewrites bool) time.Duration {
+	estimate := m.At(sizes.Prod)
+	if !m.Grows || sizes.Prod <= sizes.Large {
+		return estimate
+	}
+	margin := scanMargin
+	if rewrites {
+		margin = rewriteMargin
+	}
+	return time.Duration(math.Round(margin * float64(estimate)))
 }
 
 // median returns the median of durations, or 0 if there are none.

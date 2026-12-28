@@ -410,7 +410,8 @@ func TestAddLoadLooksAtTheMeasuredTime(t *testing.T) {
 	migration := func(d time.Duration) []observe.Run {
 		return runs(true, stmt("ALTER TABLE orders ADD c int", d, lock(orders, "AccessExclusiveLock")))
 	}
-	r := evaluate(migration(time.Millisecond), migration(14*time.Millisecond), map[string]Sizes{orders: big})
+	r := evaluate(migration(time.Millisecond), migration(14*time.Millisecond),
+		map[string]Sizes{orders: SampleSizes(10_000_000, 1_000_000)})
 	if r.Status != StatusOK || r.Statements[0].Locks[0].Estimate < DelayedAfter {
 		t.Fatalf("status = %s, estimate = %v; want OK with a long estimate", r.Status, r.Statements[0].Locks[0].Estimate)
 	}
@@ -525,13 +526,32 @@ func TestUncertainOK(t *testing.T) {
 	slowRead := sampled(exclusive, 40*ms, 0)
 	slowRead.Blind = 30 * ms
 	held := sampled(exclusive, 40*ms, 30*ms)
+	rewriting := func(runs []observe.Run) []observe.Run {
+		for _, run := range runs {
+			run.Units[0].Statements[0].Rewritten = []string{orders}
+		}
+		return runs
+	}
+	sampledFor := func(held time.Duration) []observe.Run {
+		return measuredRuns(false, sampled(exclusive, 200*ms, held))
+	}
 	tests := []struct {
 		name         string
 		small, large []observe.Run
 		prod         int64
 		want         string // in the only warning, or "" for none
 	}{
-		{"growing and constant statement", twice(5*ms, 5*ms), twice(17*ms, 14*ms), 50_000_000, "for 1.55s"},
+		{"growing and constant statement", twice(5*ms, 5*ms), twice(17*ms, 14*ms), 50_000_000, "for 1.902s"},
+		// The estimates are 801ms, and 865ms for the sampled locks. Growth in
+		// proportion to the rows gives no more than 950ms.
+		{"growing scan", altered(5 * ms), altered(17 * ms), 50_000_000, "for 1.202s"},
+		{"growing rewrite", rewriting(altered(5 * ms)), rewriting(altered(17 * ms)), 50_000_000, "for 2.403s"},
+		{"growing sampled lock", sampledFor(20 * ms), sampledFor(85 * ms), 10_000_000, "for 1.298s"},
+		{"growing sampled lock of a rewrite", rewriting(sampledFor(20 * ms)), rewriting(sampledFor(85 * ms)),
+			10_000_000, "for 2.595s"},
+		{"growing, measured at the size of production", rewriting(altered(200 * ms)), rewriting(altered(900 * ms)),
+			1_000_000, ""},
+		{"constant rewrite", rewriting(altered(9 * ms)), rewriting(altered(10 * ms)), 50_000_000, ""},
 		{"long constant statement", altered(600 * ms), altered(609 * ms), 50_000_000, "for 30.45s"},
 		{"late small runs", altered(57*ms, 62*ms, 90*ms), altered(65*ms, 66*ms, 67*ms), 50_000_000, "for 3.25s"},
 		{"sampled lock missed in the small run", measuredRuns(false, missed), measuredRuns(false, held),

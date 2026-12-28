@@ -216,7 +216,8 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		modes := map[observe.Lock]bool{} // without the time held
 		for _, s := range all {
 			for _, l := range s.Locks {
-				modes[observe.Lock{Table: l.Table, View: l.View, Mode: l.Mode}] = true
+				l.Held = 0
+				modes[l] = true
 				if l.View {
 					continue
 				}
@@ -395,12 +396,11 @@ func compareLocks(a, b observe.Lock) int {
 	return cmp.Or(strings.Compare(a.Table, b.Table), strings.Compare(a.Mode, b.Mode))
 }
 
-// blocks says whether l makes reads and writes wait. For a view only the lock
-// that stops its readers counts: a refresh also takes modes that stop the writes
-// of a table, and nothing else writes to a materialized view. So a lock that
-// stops only the writes through a plain view, as of CREATE TRIGGER, is left out.
+// blocks says whether l makes reads and writes wait. For a materialized view only
+// the lock that stops its readers counts: a refresh also takes modes that stop the
+// writes of a table, and nothing else writes to a materialized view.
 func blocks(l observe.Lock) (reads, writes bool) {
-	if l.View && l.Mode != "AccessExclusiveLock" {
+	if l.Materialized && l.Mode != "AccessExclusiveLock" {
 		return false, false
 	}
 	switch l.Mode {

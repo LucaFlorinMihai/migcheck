@@ -28,10 +28,11 @@ const closeTimeout = 5 * time.Second
 
 // Lock is a lock on a table or view that existed before the migration.
 type Lock struct {
-	Table string        // "public.orders", which is a view if View is set
-	View  bool          // or a materialized view
-	Mode  string        // pg_locks.mode, or RowLocks
-	Held  time.Duration // set only when Unit.Tx is false
+	Table        string        // "public.orders"
+	View         bool          // Table is a view or a materialized view
+	Materialized bool          // Table is a materialized view
+	Mode         string        // pg_locks.mode, or RowLocks
+	Held         time.Duration // set only when Unit.Tx is false
 }
 
 // Statement is what one statement of the migration did.
@@ -161,9 +162,10 @@ func closeConn(conn *pgx.Conn) {
 
 // table is a table or view as it was before the migration, except for filenode.
 type table struct {
-	name     string
-	view     bool   // or a materialized view
-	filenode uint32 // as of the last statement; not kept for views
+	name         string
+	view         bool   // or a materialized view
+	materialized bool   // a materialized view
+	filenode     uint32 // as of the last statement; not kept for views
 }
 
 // snapshot lists the tables and views by oid. Locks are matched against this
@@ -171,7 +173,7 @@ type table struct {
 // still seen and new ones are ignored.
 func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'),
+		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'), c.relkind = 'm',
 			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -182,9 +184,9 @@ func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	tables := map[uint32]*table{}
 	var oid, filenode uint32
 	var name string
-	var view bool
-	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &filenode}, func() error {
-		tables[oid] = &table{name: name, view: view, filenode: filenode}
+	var view, materialized bool
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode}, func() error {
+		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode}
 		return nil
 	})
 	return tables, err
@@ -382,7 +384,7 @@ func (o *observer) targets(ctx context.Context, sql string) ([][]string, error) 
 // lock returns the Lock for k, which is on a table or view of the snapshot.
 func (o *observer) lock(k lockKey) Lock {
 	t := o.tables[k.table]
-	return Lock{Table: t.name, View: t.view, Mode: k.mode}
+	return Lock{Table: t.name, View: t.view, Materialized: t.materialized, Mode: k.mode}
 }
 
 // tracked returns the locks that are on tables and views of the snapshot, sorted

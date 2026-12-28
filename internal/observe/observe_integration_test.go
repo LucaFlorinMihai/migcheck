@@ -207,8 +207,8 @@ func TestViews(t *testing.T) {
 		s := run.Units[i].Statements[0]
 		wantLock(t, s, want+" AccessExclusiveLock")
 		for _, l := range s.Locks {
-			if l.View != (l.Table != "public.parent") {
-				t.Errorf("%q: View of %+v is wrong", s.SQL, l)
+			if l.View != (l.Table != "public.parent") || l.Materialized != (l.Table == "public.parent_ids") {
+				t.Errorf("%q: View or Materialized of %+v is wrong", s.SQL, l)
 			}
 		}
 		if len(s.Rewritten) != 0 {

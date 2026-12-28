@@ -12,7 +12,7 @@ import (
 const (
 	orders    = "public.orders"
 	customers = "public.customers"
-	totals    = "public.totals" // a view
+	totals    = "public.totals" // a materialized view
 )
 
 var big = SampleSizes(50_000_000, 1_000_000)
@@ -21,6 +21,10 @@ func lock(table, mode string) observe.Lock { return observe.Lock{Table: table, M
 
 func viewLock(view, mode string) observe.Lock {
 	return observe.Lock{Table: view, Mode: mode, View: true}
+}
+
+func materializedLock(view, mode string) observe.Lock {
+	return observe.Lock{Table: view, Mode: mode, View: true, Materialized: true}
 }
 
 func stmt(sql string, duration time.Duration, locks ...observe.Lock) observe.Statement {
@@ -66,26 +70,29 @@ func TestLockHeldUntilCommit(t *testing.T) {
 
 func TestBlocks(t *testing.T) {
 	tests := []struct {
-		mode                  string
-		reads, writes         bool // of a table
-		viewReads, viewWrites bool
+		mode          string
+		reads, writes bool // of a table or a plain view
+		materialized  bool // both, of a materialized view
 	}{
-		{"AccessShareLock", false, false, false, false},
-		{"RowShareLock", false, false, false, false},
-		{"RowExclusiveLock", false, false, false, false},
-		{"ShareUpdateExclusiveLock", false, false, false, false},
-		{"ShareLock", false, true, false, false},
-		{"ShareRowExclusiveLock", false, true, false, false},
-		{"ExclusiveLock", false, true, false, false},
-		{"AccessExclusiveLock", true, true, true, true},
-		{observe.RowLocks, false, true, false, false},
+		{"AccessShareLock", false, false, false},
+		{"RowShareLock", false, false, false},
+		{"RowExclusiveLock", false, false, false},
+		{"ShareUpdateExclusiveLock", false, false, false},
+		{"ShareLock", false, true, false},
+		{"ShareRowExclusiveLock", false, true, false},
+		{"ExclusiveLock", false, true, false},
+		{"AccessExclusiveLock", true, true, true},
+		{observe.RowLocks, false, true, false},
 	}
 	for _, tt := range tests {
 		if reads, writes := blocks(lock(orders, tt.mode)); reads != tt.reads || writes != tt.writes {
 			t.Errorf("%s on a table: blocks = %t, %t; want %t, %t", tt.mode, reads, writes, tt.reads, tt.writes)
 		}
-		if reads, writes := blocks(viewLock(totals, tt.mode)); reads != tt.viewReads || writes != tt.viewWrites {
-			t.Errorf("%s on a view: blocks = %t, %t; want %t, %t", tt.mode, reads, writes, tt.viewReads, tt.viewWrites)
+		if reads, writes := blocks(viewLock("public.recent", tt.mode)); reads != tt.reads || writes != tt.writes {
+			t.Errorf("%s on a view: blocks = %t, %t; want %t, %t", tt.mode, reads, writes, tt.reads, tt.writes)
+		}
+		if reads, writes := blocks(materializedLock(totals, tt.mode)); reads != tt.materialized || writes != tt.materialized {
+			t.Errorf("%s on a materialized view: blocks = %t, %t; want both %t", tt.mode, reads, writes, tt.materialized)
 		}
 	}
 }
@@ -96,7 +103,7 @@ func TestRefreshOfView(t *testing.T) {
 		migration := func(d time.Duration) []observe.Run {
 			locks := []observe.Lock{lock(orders, "AccessShareLock")}
 			for _, mode := range modes {
-				l := viewLock(totals, mode)
+				l := materializedLock(totals, mode)
 				if !tx {
 					l.Held = d
 				}
@@ -115,6 +122,21 @@ func TestRefreshOfView(t *testing.T) {
 		if r.Status != StatusOK || r.Statements[0].SizeTable != orders || len(r.Warnings) != 0 {
 			t.Errorf("concurrent refresh, tx %t: result = %+v, want OK scaled by orders", tx, r)
 		}
+	}
+}
+
+// Writes through a view wait for a new trigger on it, as they do on a table.
+func TestTriggerOnView(t *testing.T) {
+	m := func(d time.Duration) []observe.Run {
+		return runs(true,
+			stmt("CREATE TRIGGER t INSTEAD OF INSERT ON recent EXECUTE FUNCTION f()", time.Millisecond,
+				viewLock("public.recent", "ShareRowExclusiveLock")),
+			stmt("SELECT count(*) FROM orders", d, lock(orders, "AccessShareLock")))
+	}
+	r := evaluate(m(400*time.Millisecond), m(1600*time.Millisecond), map[string]Sizes{orders: big})
+
+	if l := r.Statements[0].Locks[0]; r.Status != StatusBlocks || l.BlocksReads || !l.BlocksWrites {
+		t.Errorf("result = %+v, want BLOCKS because of the writes through recent", r)
 	}
 }
 

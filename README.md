@@ -321,8 +321,9 @@ the difference between your machine and your production server.
 - **Materialized views have no size here, not even with `--seed`.** A migration
   that would be OK gives code 2 if it reads, indexes or rebuilds one while it holds
   a lock that blocks. Examples are the refresh of a view that reads another
-  materialized one, a `CLUSTER` or `REINDEX` of one, and a `DROP VIEW` followed by a
-  query of one in the same transaction. Give such a query a transaction of its own.
+  materialized one, a `CLUSTER` or `REINDEX` of one, and a `DROP VIEW` or
+  `ALTER TABLE` followed in the same transaction by a query of one, or by an
+  `ANALYZE` without a table. Give such a query or `ANALYZE` its own transaction.
 
 **GitHub Action**
 

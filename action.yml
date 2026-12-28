@@ -1,0 +1,54 @@
+name: migcheck
+description: Says whether the Postgres migrations a pull request adds would block production.
+
+inputs:
+  migrations:
+    description: Glob of the migration files, such as "db/migrations/*.sql".
+    required: true
+  schema:
+    description: The schema before the migrations. It is read from the base commit.
+    required: true
+  rows:
+    description: Rows of a table in production, one "table=N" per line (default 10000000 per table).
+  seed:
+    description: SQL that fills the tables; ":rows" is the number of rows (default is data generated from the schema).
+  tx:
+    description: '"single" runs a file in one transaction, "none" statement by statement (default single).'
+  max-block:
+    description: How long reads or writes may be blocked (default 1s).
+  pg:
+    description: Postgres version, 14 or newer (default 17).
+  token:
+    description: 'Token for the pull request comment. It needs "pull-requests: write".'
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache-dependency-path: ${{ github.action_path }}/go.sum
+
+    - name: Build migcheck
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/migcheck-bin/migcheck" ./cmd/migcheck
+
+    - name: Check the new migrations
+      shell: bash
+      env:
+        MIGCHECK_MIGRATIONS: ${{ inputs.migrations }}
+        MIGCHECK_SCHEMA: ${{ inputs.schema }}
+        MIGCHECK_ROWS: ${{ inputs.rows }}
+        MIGCHECK_SEED: ${{ inputs.seed }}
+        MIGCHECK_TX: ${{ inputs.tx }}
+        MIGCHECK_MAX_BLOCK: ${{ inputs.max-block }}
+        MIGCHECK_PG: ${{ inputs.pg }}
+        MIGCHECK_TOKEN: ${{ inputs.token }}
+        MIGCHECK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        MIGCHECK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        MIGCHECK_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        MIGCHECK_PR: ${{ github.event.pull_request.number }}
+      run: MIGCHECK_BIN="$RUNNER_TEMP/migcheck-bin/migcheck" bash "$GITHUB_ACTION_PATH/action/run.sh"

@@ -78,6 +78,19 @@ connects to it; it only reads the files. The first run also downloads the
 | 1 | BLOCKS: over the limit, or FAILS: the migration fails |
 | 2 | Could not measure. There is no report, only an error on stderr |
 
+**A backfill or a new constraint can give code 2**, which also fails a CI job.
+Without `--seed`, that happens when:
+
+- an `UPDATE`, `DELETE` or `MERGE` changes less than 10% of the generated rows of
+  a table with over 1M rows in production (10M is assumed without `--rows`), and
+  the verdict would be OK;
+- the generated data rejects the migration, for example a new `UNIQUE` or
+  `CHECK` constraint.
+
+Pass `--seed` with SQL that fills the tables with data like yours. The matched
+rows are then not checked: a seed where a statement matches few rows gives a low
+estimate, with no warning.
+
 `--tx single` puts the whole file in one transaction, as many migration tools do.
 `BEGIN` and `COMMIT` written in the file are kept in either mode. Statements such
 as `CREATE INDEX CONCURRENTLY` cannot run in a transaction, so they need
@@ -175,8 +188,8 @@ jobs:
    fastest runs at the two sizes differ by 10 ms or less, the duration is treated
    as constant.
 
-The verdict is BLOCKS if a lock that blocks reads or writes is estimated to last
-longer than `--max-block`.
+The verdict is BLOCKS if a lock on a table that blocks reads or writes, or a row
+lock that blocks writes, is estimated to last longer than `--max-block`.
 
 ## How accurate is it?
 
@@ -218,9 +231,8 @@ the difference between your machine and your production server.
   wider than yours, or narrower.
 - The test data probably fits in memory. Your production data may not, which
   makes the estimate optimistic.
-- The model is linear. Work whose cost per row rises with the table is
-  underestimated: the sort of an index build, or the table rewrite measured
-  above.
+- The model is linear. Work whose cost per row rises with the table, as a sort
+  can, can be underestimated. The table rewrite measured above was.
 - Long transactions in production, which can keep a migration waiting for its
   lock while other queries queue behind it, are not simulated.
 - There are three runs at each size. A difference of up to 10 ms between the
@@ -228,15 +240,18 @@ the difference between your machine and your production server.
 - An OK carries the warning "this OK is not certain" when a duration that grows
   in proportion to the rows could still pass the limit. This also happens for
   harmless migrations on very large tables (for `ADD COLUMN`, somewhere above 100
-  million rows) and with many statements in one transaction. The warning is not a
-  guarantee in the other direction: work that grows faster can exceed it.
+  million rows) and with many statements in one transaction.
+- That worst case is not a bound. It assumes growth no faster than the table and
+  the same conditions as the measurement. The false OK above (`set_not_null`)
+  exceeded it, 1.17s against 1.02s; the cause was not established.
 
 **What is not seen**
 
 - Statements that Postgres refuses inside a transaction are watched from another
   connection every 10 ms, so a very short lock can be missed.
-- `REFRESH MATERIALIZED VIEW` blocks the readers of the view, and this is not
-  reported.
+- **Locks on views and materialized views are not reported.** `DROP VIEW`,
+  `ALTER MATERIALIZED VIEW` or `REFRESH MATERIALIZED VIEW` can block readers, in
+  a transaction until commit, and the verdict can still be OK.
 - Tables without a primary key get no queries.
 
 **Data generation**

@@ -439,6 +439,27 @@ has "$tmp/summary" 'panic: boom'
 has "$tmp/summary" 'exit code 3'
 same "$log/gh.body" "$tmp/summary"
 
+# A green job without a report would read as "nothing blocks".
+new_repo "a summary that cannot be written"
+put migrations/2_ok.sql 'SELECT 1;\n'
+commit pr
+merge_checkout
+run GITHUB_STEP_SUMMARY="$tmp/missing/summary"
+equal "$code" 2 'exit code'
+equal "$(grep -c -e '--method POST ' "$log/gh.calls")" 1 'comments'
+marked "$log/gh.body"
+has "$log/gh.body" '## OK `2_ok.sql`'
+has "$log/gh.body" 'migcheck could not run'
+
+new_repo "no new migrations and a summary that cannot be written"
+put other/2_other.sql 'SELECT 1;\n'
+commit pr
+merge_checkout
+run GITHUB_STEP_SUMMARY="$tmp/missing/summary"
+equal "$code" 2 'exit code'
+marked "$log/gh.body"
+has "$log/gh.body" 'migcheck could not run'
+
 new_repo "comment is updated, not repeated"
 put migrations/2_blocks.sql '-- FAKE:blocks\n'
 commit pr

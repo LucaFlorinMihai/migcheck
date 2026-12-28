@@ -25,7 +25,7 @@ api_token=${MIGCHECK_TOKEN-}
 unset MIGCHECK_TOKEN
 
 pr=      # set once there is a pull request to comment on
-reported= # set once the report is published
+reported= # set once the report is in the job summary
 status=2 # anything that ends the script early means "could not measure"
 child=   # migcheck, while it runs
 log=     # tail, which copies the stderr of migcheck to the job log
@@ -110,12 +110,13 @@ stop_report() {
 }
 
 # publish FILE [update] appends the report to the job summary and puts it in the
-# comment. With "update" it changes an existing comment but does not add one.
+# comment. With "update" it changes an existing comment but does not add one. The
+# callers set status after it: a report that nobody can see must not pass.
 publish() {
 	# A signal from here on would leave the report half published.
 	trap '' INT TERM
-	reported=1
 	cat "$1" >>"$GITHUB_STEP_SUMMARY"
+	reported=1
 	if [ -n "$pr" ]; then
 		comment "$1" "${2-}"
 	fi
@@ -297,10 +298,10 @@ find_base
 find_added
 
 if [ ${#added[@]} -eq 0 ]; then
-	status=0
 	header >"$report"
 	printf '\nThis pull request adds no new migrations.\n' >>"$report"
 	publish "$report" update
+	status=0
 	exit
 fi
 
@@ -322,5 +323,5 @@ for file in "${added[@]}"; do
 	plain_utf8 "./$file" >>"$work/schema.sql" || die "cannot convert './$file' to UTF-8."
 done
 
-status=$worst
 publish "$report"
+status=$worst

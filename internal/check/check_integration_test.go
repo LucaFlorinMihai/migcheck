@@ -300,3 +300,58 @@ func TestTooFewRowsChangedWithSeed(t *testing.T) {
 	result, err := runShop(t, "DELETE FROM orders WHERE note = 'cancelled'", migration.TxSingle, 1000, nil)
 	wantWarnings(t, result, err, estimate.StatusOK)
 }
+
+// loadSchema has a table with a primary key, one without and one that stays
+// empty.
+const (
+	loadSchema = `
+CREATE TABLE orders (id int PRIMARY KEY, note text);
+CREATE TABLE log (note text);
+CREATE TABLE empty (id int PRIMARY KEY);`
+	loadSeed = `
+INSERT INTO orders SELECT g, 'n' FROM generate_series(1, :rows) g;
+INSERT INTO log SELECT 'n' FROM generate_series(1, :rows) g;`
+)
+
+func runLoaded(t *testing.T, sql string) estimate.Result {
+	t.Helper()
+	result, err := Run(context.Background(), Config{
+		Name: "migration.sql", Migration: sql, Schema: loadSchema, Seed: loadSeed,
+		Rows: map[string]int64{"public.orders": 2000, "public.log": 2000, "public.empty": 0},
+		Tx:   migration.TxSingle, MaxBlock: time.Second, PGVersion: "17", SampleLarge: 1000,
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return result
+}
+
+func TestQueriesDelayedUnderLoad(t *testing.T) {
+	result := runLoaded(t, "LOCK TABLE orders; SELECT pg_sleep(1.2); ALTER TABLE log ADD c int; ALTER TABLE empty ADD c int")
+
+	load := result.Load
+	if load == nil || load.Rows != 1000 || load.Total == 0 || load.Delayed == 0 || load.Failed != 0 {
+		t.Errorf("Load = %+v, want delayed queries at 1000 rows", load)
+	}
+	want := []string{"no queries were sent to public.log, which has no primary key"}
+	if result.Status != estimate.StatusBlocks || !slices.Equal(result.Warnings, want) {
+		t.Errorf("status = %s, warnings = %q; want BLOCKS and %q", result.Status, result.Warnings, want)
+	}
+}
+
+func TestNoQueriesSent(t *testing.T) {
+	result := runLoaded(t, "ALTER TABLE empty ADD c int")
+
+	if result.Load != nil || len(result.Warnings) != 0 {
+		t.Errorf("Load = %+v, warnings = %q; want neither", result.Load, result.Warnings)
+	}
+}
+
+// The traffic is stopped although the migration fails under it.
+func TestFailsUnderLoad(t *testing.T) {
+	result := runLoaded(t, "DO $$ BEGIN IF EXISTS (SELECT FROM orders) THEN RAISE 'no'; END IF; END $$")
+
+	if result.Status != estimate.StatusFails || result.Load != nil {
+		t.Errorf("status = %s, Load = %+v; want FAILS without a load", result.Status, result.Load)
+	}
+}

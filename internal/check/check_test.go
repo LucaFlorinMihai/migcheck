@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"migcheck/internal/estimate"
 	"migcheck/internal/migration"
 	"migcheck/internal/observe"
@@ -149,5 +151,17 @@ func TestGeneratedRows(t *testing.T) {
 	wantLarge := map[string]int64{"public.customers": 1_000_000, "public.regions": 40, "public.empty": 0, "public.orders": 1_000_000}
 	if !maps.Equal(small, wantSmall) || !maps.Equal(large, wantLarge) {
 		t.Errorf("generatedRows = %v, %v; want %v, %v", small, large, wantSmall, wantLarge)
+	}
+}
+
+// A deadlock with the traffic is one that production would have too.
+func TestDeadlockHint(t *testing.T) {
+	err := &observe.MigrationError{SQL: "ALTER TABLE orders ADD c int", Err: &pgconn.PgError{Code: "40P01"}}
+
+	result, got := failed(Config{Tx: migration.TxSingle}, err)
+
+	const hint = "queries that change the same rows can deadlock with this migration: change the data in a separate transaction"
+	if got != nil || result.Status != estimate.StatusFails || result.Hint != hint {
+		t.Errorf("status = %s, hint = %q, error = %v; want FAILS with the hint", result.Status, result.Hint, got)
 	}
 }

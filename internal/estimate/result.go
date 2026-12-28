@@ -21,6 +21,10 @@ const (
 	StatusFails  Status = "FAILS"
 )
 
+// DelayedAfter is how long a query takes to count as delayed, and how long a
+// lock must be held to explain such a delay.
+const DelayedAfter = 100 * time.Millisecond
+
 // LockReport is how long a lock on a table is expected to last in production.
 type LockReport struct {
 	Table, Mode               string
@@ -60,6 +64,27 @@ type Result struct {
 	FailedCode string // SQLSTATE
 	Error      string
 	Hint       string // what to try about Error, if anything
+	// longestBlock is the longest that a lock which blocks reads or writes was
+	// held at the large volume, as measured.
+	longestBlock time.Duration
+}
+
+// AddLoad sets the Load of r to the run with the median number of delayed
+// queries among runs, which are those at the large volume, unless no query was
+// sent. It warns if the delays of a migration that is OK have no lock to show.
+func (r *Result) AddLoad(runs []LoadReport) {
+	if len(runs) == 0 {
+		return
+	}
+	sorted := slices.SortedFunc(slices.Values(runs), func(a, b LoadReport) int { return cmp.Compare(a.Delayed, b.Delayed) })
+	load := sorted[(len(sorted)-1)/2]
+	if load.Total == 0 {
+		return
+	}
+	r.Load = &load
+	if r.Status == StatusOK && load.Delayed*100 > load.Total && r.longestBlock < DelayedAfter {
+		r.Warnings = append(r.Warnings, "queries were delayed although no lock was held long enough to explain it")
+	}
 }
 
 // Input is what Evaluate needs. All runs are of the same migration, so they have
@@ -80,9 +105,10 @@ func Evaluate(in Input) Result {
 	unsized := map[string]bool{}
 	locked := map[string]bool{} // by the statements evaluated so far
 	for u, unit := range in.Large[0].Units {
-		reports := evaluateUnit(in, u, locked, unsized)
+		reports, sampled := evaluateUnit(in, u, locked, unsized)
+		result.longestBlock = max(result.longestBlock, sampled)
 		if unit.Tx {
-			holdUntilCommit(reports)
+			result.longestBlock = max(result.longestBlock, holdUntilCommit(reports))
 		}
 		result.Statements = append(result.Statements, reports...)
 	}
@@ -102,10 +128,11 @@ func Evaluate(in Input) Result {
 
 // evaluateUnit reports on the statements of unit u, each on its own. It adds to
 // locked the tables that they lock, and to unsized those of them that have no
-// size.
-func evaluateUnit(in Input, u int, locked, unsized map[string]bool) []StatementReport {
+// size. Outside a transaction, longestBlock is the longest that a lock which
+// blocks was seen at the large volume.
+func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []StatementReport,
+	longestBlock time.Duration) {
 	unit := in.Large[0].Units[u]
-	var reports []StatementReport
 	for i, first := range unit.Statements {
 		small, large := measured(in.Small, u, i), measured(in.Large, u, i)
 		all := slices.Concat(small, large)
@@ -147,24 +174,33 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) []StatementR
 			if !unit.Tx {
 				held := Fit(report.Sizes.Small, report.Sizes.Large, heldTimes(small, key), heldTimes(large, key))
 				l.Estimate = held.At(report.Sizes.Prod)
+				if l.BlocksReads || l.BlocksWrites {
+					longestBlock = max(longestBlock, median(heldTimes(large, key)))
+				}
 			}
 			report.Locks = append(report.Locks, l)
 		}
 		reports = append(reports, report)
 	}
-	return reports
+	return reports, longestBlock
 }
 
 // holdUntilCommit sets the estimate of each lock of a transaction to the time
-// from its statement to the last one.
-func holdUntilCommit(reports []StatementReport) {
-	var rest time.Duration
+// from its statement to the last one. It returns the longest of those times, as
+// measured at the large volume, of the locks which block.
+func holdUntilCommit(reports []StatementReport) (longestBlock time.Duration) {
+	var rest, measured time.Duration
 	for i := len(reports) - 1; i >= 0; i-- {
 		rest += reports[i].Estimate
-		for j := range reports[i].Locks {
+		measured += reports[i].Large
+		for j, l := range reports[i].Locks {
 			reports[i].Locks[j].Estimate = rest
+			if l.BlocksReads || l.BlocksWrites {
+				longestBlock = max(longestBlock, measured)
+			}
 		}
 	}
+	return longestBlock
 }
 
 // measured returns statement i of unit u as each run saw it.

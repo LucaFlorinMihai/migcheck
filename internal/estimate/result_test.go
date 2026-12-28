@@ -259,3 +259,86 @@ func TestUpdateFromTemporaryTable(t *testing.T) {
 
 	wantScaledByOrders(t, r, 20*time.Second)
 }
+
+// loaded returns the load of three runs of 1000 queries with these many
+// delayed.
+func loaded(delayed ...int) []LoadReport {
+	var runs []LoadReport
+	for _, d := range delayed {
+		runs = append(runs, LoadReport{Rows: 1_000_000, Total: 1000, Delayed: d, Failed: d / 10})
+	}
+	return runs
+}
+
+func TestAddLoadKeepsTheMedianRun(t *testing.T) {
+	r := Result{Status: StatusOK}
+	r.AddLoad(loaded(900, 0, 40))
+
+	if want := (LoadReport{Rows: 1_000_000, Total: 1000, Delayed: 40, Failed: 4}); r.Load == nil || *r.Load != want {
+		t.Errorf("Load = %+v, want %+v", r.Load, want)
+	}
+}
+
+func TestAddLoadWithoutQueries(t *testing.T) {
+	for _, runs := range [][]LoadReport{nil, {{Rows: 100}, {Rows: 100}, {Rows: 100}}} {
+		r := Result{Status: StatusOK}
+		r.AddLoad(runs)
+		if r.Load != nil || len(r.Warnings) != 0 {
+			t.Errorf("AddLoad(%v): Load = %+v, warnings = %q; want neither", runs, r.Load, r.Warnings)
+		}
+	}
+}
+
+func TestAddLoadWarns(t *testing.T) {
+	const warning = "queries were delayed although no lock was held long enough to explain it"
+	ms := time.Millisecond
+	alter := func(mode string, tx bool, first, second time.Duration) Result {
+		l := observe.Lock{Table: orders, Mode: mode}
+		if !tx {
+			l.Held = first
+		}
+		m := runs(tx, stmt("ALTER TABLE orders ADD c int", first, l), stmt("SELECT 1", second))
+		return evaluate(m, m, map[string]Sizes{orders: SampleSizes(1000, 1000)})
+	}
+	tests := []struct {
+		name    string
+		result  Result
+		delayed int
+		warns   bool
+	}{
+		{"no lock", evaluate(runs(true, stmt("SELECT 1", ms)), runs(true, stmt("SELECT 1", ms)), nil), 11, true},
+		{"1% is not more than 1%", alter("AccessExclusiveLock", true, ms, ms), 10, false},
+		{"short lock", alter("AccessExclusiveLock", true, 40*ms, 59*ms), 500, true},
+		{"held until commit", alter("AccessExclusiveLock", true, 40*ms, 60*ms), 500, false},
+		{"writes blocked", alter("ShareLock", true, 100*ms, 0), 500, false},
+		{"long lock that blocks nothing", alter("ShareUpdateExclusiveLock", true, 500*ms, 0), 500, true},
+		{"sampled short lock", alter("AccessExclusiveLock", false, 99*ms, 500*ms), 500, true},
+		{"sampled long lock", alter("AccessExclusiveLock", false, 100*ms, 0), 500, false},
+		{"blocks", alter("AccessExclusiveLock", true, 2*time.Second, 0), 500, false},
+	}
+	for _, tt := range tests {
+		tt.result.AddLoad(loaded(tt.delayed, tt.delayed, tt.delayed))
+
+		if got := slices.Contains(tt.result.Warnings, warning); got != tt.warns {
+			t.Errorf("%s: warnings = %q, status %s; want the warning: %t", tt.name, tt.result.Warnings, tt.result.Status, tt.warns)
+		}
+	}
+}
+
+// What counts is how long the lock was held at the large volume, not the
+// estimate for production.
+func TestAddLoadLooksAtTheMeasuredTime(t *testing.T) {
+	migration := func(d time.Duration) []observe.Run {
+		return runs(true, stmt("ALTER TABLE orders ADD c int", d, lock(orders, "AccessExclusiveLock")))
+	}
+	r := evaluate(migration(time.Millisecond), migration(9*time.Millisecond), map[string]Sizes{orders: big})
+	if r.Status != StatusOK || r.Statements[0].Locks[0].Estimate < DelayedAfter {
+		t.Fatalf("status = %s, estimate = %v; want OK with a long estimate", r.Status, r.Statements[0].Locks[0].Estimate)
+	}
+
+	r.AddLoad(loaded(500, 500, 500))
+
+	if len(r.Warnings) != 1 {
+		t.Errorf("warnings = %q, want one", r.Warnings)
+	}
+}

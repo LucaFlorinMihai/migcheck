@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"migcheck/internal/estimate"
+	"migcheck/internal/load"
 	"migcheck/internal/migration"
 	"migcheck/internal/observe"
 	"migcheck/internal/pg"
@@ -27,6 +28,7 @@ const (
 	defaultProdRows    = 10_000_000 // of a table that Config.Rows leaves out
 	defaultSampleLarge = 1_000_000
 	runsPerVolume      = 3
+	settle             = 500 * time.Millisecond // of traffic alone, before and after the migration
 
 	baseDB  = "base" // the schema without data
 	trialDB = "trial"
@@ -102,7 +104,7 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 	if err != nil {
 		return none, err
 	}
-	trial, err := measure(ctx, server, trialDB, baseDB, units, state)
+	trial, _, _, err := measure(ctx, server, trialDB, baseDB, units, state, nil)
 	if err != nil {
 		return failed(cfg, err)
 	}
@@ -150,7 +152,7 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 		for _, v := range []*volume{small, large} {
 			for n := range runsPerVolume {
 				say("run %d of %d on the %s volume", n+1, runsPerVolume, v.name)
-				run, err := measure(ctx, server, runDB, v.name, units, state)
+				run, stats, skipped, err := measure(ctx, server, runDB, v.name, units, state, touched)
 				if err != nil {
 					// The trial run passed, so it is the data that the migration
 					// rejects, and ours says nothing about production.
@@ -161,6 +163,8 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 					return failed(cfg, err)
 				}
 				v.runs = append(v.runs, run)
+				v.skipped = skipped
+				v.loads = append(v.loads, loadReport(stats, skipped, v.loaded))
 			}
 		}
 
@@ -182,6 +186,11 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 				}
 				result.Warnings = append(result.Warnings, warnings...)
 			}
+			result.AddLoad(large.loads)
+			for _, table := range large.skipped {
+				result.Warnings = append(result.Warnings,
+					fmt.Sprintf("no queries were sent to %s, which has no primary key", table))
+			}
 			return result, nil
 		}
 		say("the migration also uses %s: measuring again", strings.Join(missed, ", "))
@@ -201,6 +210,20 @@ type volume struct {
 	generate map[string]int64 // without a seed, the rows of each table to fill
 	loaded   map[string]int64 // the rows really put in the touched tables
 	runs     []observe.Run
+	loads    []estimate.LoadReport // of the traffic during each run
+	skipped  []string              // tables with rows that the traffic left out
+}
+
+// loadReport reports on the traffic of one run, whose rows are those of the
+// largest table that got queries.
+func loadReport(stats load.Stats, skipped []string, loaded map[string]int64) estimate.LoadReport {
+	report := estimate.LoadReport{Total: stats.Total, Delayed: stats.Delayed, Failed: stats.Failed}
+	for table, rows := range loaded {
+		if !slices.Contains(skipped, table) {
+			report.Rows = max(report.Rows, rows)
+		}
+	}
+	return report
 }
 
 // prodRows returns the rows of a table in production and whether they are
@@ -413,29 +436,63 @@ func serverStateAt(ctx context.Context, server *pg.Server) (serverState, error) 
 	return readServerState(ctx, conn)
 }
 
-// measure runs the migration on a fresh copy of template, named db, and leaves
-// the server as state says it was.
+// measure runs the migration on a fresh copy of template, named db, while
+// queries hit the tables, and leaves the server as state says it was. It also
+// returns what happened to the queries and the tables that got none.
 func measure(ctx context.Context, server *pg.Server, db, template string, units []migration.Unit,
-	state serverState) (observe.Run, error) {
-	var none observe.Run
-	if err := server.CreateDB(ctx, db, template); err != nil {
-		return none, err
+	state serverState, tables []string) (run observe.Run, stats load.Stats, skipped []string, err error) {
+	if err = server.CreateDB(ctx, db, template); err != nil {
+		return
 	}
 	// So that a checkpoint of the copying does not land in the measurement.
-	if err := server.Psql(ctx, db, "CHECKPOINT;", nil); err != nil {
-		return none, fmt.Errorf("checkpoint: %w", err)
+	if err = server.Psql(ctx, db, "CHECKPOINT;", nil); err != nil {
+		err = fmt.Errorf("checkpoint: %w", err)
+		return
 	}
-	run, err := observe.Migrate(ctx, server.DSN(db), units)
+	if run, stats, skipped, err = migrateUnderLoad(ctx, server.DSN(db), units, tables); err != nil {
+		return
+	}
+	if err = server.DropDB(ctx, db); err != nil {
+		return
+	}
+	err = state.restore(ctx, server.DSN("postgres"))
+	return
+}
+
+// migrateUnderLoad runs the migration on the database at dsn with traffic on the
+// tables, if there are any. The traffic has stopped when it returns.
+func migrateUnderLoad(ctx context.Context, dsn string, units []migration.Unit,
+	tables []string) (run observe.Run, stats load.Stats, skipped []string, err error) {
+	if len(tables) == 0 {
+		run, err = observe.Migrate(ctx, dsn, units)
+		return
+	}
+	traffic, err := load.Start(ctx, dsn, tables)
 	if err != nil {
-		return none, err
+		err = fmt.Errorf("start the traffic: %w", err)
+		return
 	}
-	if err := server.DropDB(ctx, db); err != nil {
-		return none, err
+	defer func() { stats = traffic.Stop() }()
+	skipped = traffic.Skipped()
+
+	if err = pause(ctx, settle); err != nil {
+		return
 	}
-	if err := state.restore(ctx, server.DSN("postgres")); err != nil {
-		return none, err
+	if run, err = observe.Migrate(ctx, dsn, units); err != nil {
+		return
 	}
-	return run, nil
+	err = pause(ctx, settle)
+	return
+}
+
+// pause waits for d, or until ctx is done.
+func pause(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
 }
 
 // failed turns the error of a measurement into a result if the migration caused
@@ -456,9 +513,14 @@ func failed(cfg Config, err error) (estimate.Result, error) {
 	if errors.As(failure, &pgErr) {
 		result.FailedCode = pgErr.Code
 	}
+	switch {
 	// 25001 is active_sql_transaction: the statement refuses to run in one.
-	if result.FailedCode == "25001" && cfg.Tx == migration.TxSingle {
+	case result.FailedCode == "25001" && cfg.Tx == migration.TxSingle:
 		result.Hint = "try --tx none"
+	// 40P01 is deadlock_detected, with the queries of the traffic.
+	case result.FailedCode == "40P01":
+		result.Hint = "queries that change the same rows can deadlock with this migration: " +
+			"change the data in a separate transaction"
 	}
 	return result, nil
 }

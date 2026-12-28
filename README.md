@@ -305,9 +305,10 @@ the difference between your machine and your production server.
 
 - `REINDEX SCHEMA`, `REINDEX DATABASE` and a `CLUSTER` without a table need
   `--tx none`. Every table of the schema file has to be filled for them.
-- A `DO` block or procedure with its own `COMMIT` cannot be measured. It gives code
-  2 with `--tx none`, and FAILS with `--tx single`. Check the statement inside it
-  on its own.
+- A `DO` block or procedure with its own `COMMIT` gives code 2, because it cannot
+  be measured. In a transaction it FAILS, because Postgres refuses it there: in a
+  `BEGIN ... COMMIT` of the file, or with `--tx single` if the file has none.
+  Check the statement inside it on its own.
 - A migration gives code 2 when it needs something that a schema dump does not
   carry:
   - a role: add `CREATE ROLE name;` to the end of the schema file, with `SUPERUSER`

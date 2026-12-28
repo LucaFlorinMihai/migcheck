@@ -47,6 +47,9 @@ type Statement struct {
 	// Targets has one entry for each table that an UPDATE, DELETE or MERGE in the
 	// SQL names: the tables that it may change, which are several only for a view.
 	Targets [][]string
+	// Blind is the longest that a lock could be held without being seen, which
+	// takes two reads of the locks. It is set only when Unit.Tx is false.
+	Blind time.Duration
 }
 
 // Unit is what one migration.Unit did.
@@ -288,7 +291,7 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 	for _, sql := range statements {
 		sampler := startSampler(func() ([]lockKey, error) { return readLocks(ctx, o.monitor, pid) })
 		duration, err := o.execute(ctx, sql)
-		held, sampleErr := sampler.finish()
+		held, blind, sampleErr := sampler.finish()
 		if err != nil {
 			return unit, statementError(ctx, sql, err)
 		}
@@ -296,7 +299,7 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 			return unit, fmt.Errorf("sample locks: %w", sampleErr)
 		}
 
-		s := Statement{SQL: sql, Duration: duration}
+		s := Statement{SQL: sql, Duration: duration, Blind: blind}
 		for _, k := range o.tracked(slices.Collect(maps.Keys(held))) {
 			s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode, Held: held[k]})
 		}

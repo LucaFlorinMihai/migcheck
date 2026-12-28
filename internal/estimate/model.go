@@ -28,10 +28,10 @@ func SampleSizes(prod, large int64) Sizes {
 // COLUMN, which does not depend on the rows, they differed by at most 4ms while
 // the medians differed by up to 30ms.
 //
-// A growth of up to minGrowth between the volumes is therefore missed, for each
-// statement that a lock is held during. Between 250k and 1M rows that is 0.7s at
-// 50 million rows in production and 13s at 1 billion. Evaluate warns about an OK
-// if what a lock can miss is more than the limit.
+// A real growth is taken for noise if the fastest runs differ by no more than
+// this, and they differ by less than the growth if every small run is late. So
+// minGrowth does not bound what a Model misses. Evaluate warns about an OK from
+// the large runs alone: see worstCase.
 const minGrowth = 10 * time.Millisecond
 
 // Model is how long something takes at a number of rows.
@@ -39,7 +39,6 @@ type Model struct {
 	Base   time.Duration
 	PerRow float64 // nanoseconds
 	Grows  bool    // false: always Base
-	noise  bool    // a difference between the volumes was taken for noise
 }
 
 // Fit builds a model from the durations measured at two row counts. It grows
@@ -55,7 +54,6 @@ func Fit(smallRows, largeRows int64, small, large []time.Duration) Model {
 	}
 	fastest := slices.Min(large) - slices.Min(small)
 	if fastest <= minGrowth {
-		constant.noise = true
 		return constant
 	}
 	// Slow runs at the small volume can bring the medians close together.
@@ -67,15 +65,14 @@ func Fit(smallRows, largeRows int64, small, large []time.Duration) Model {
 	}
 }
 
-// unseen returns how much the estimate for the production rows of sizes can lack
-// because m, built from durations at the other two sizes, takes a growth of up to
-// minGrowth between them for noise.
-func (m Model) unseen(sizes Sizes) time.Duration {
-	if !m.noise {
+// worstCase returns the longest that something can take in production if it took
+// at most atLarge at the large volume, because a duration grows at most in
+// proportion to the rows. It is 0 without a table to scale by.
+func worstCase(atLarge time.Duration, sizes Sizes) time.Duration {
+	if sizes.Large == 0 {
 		return 0
 	}
-	// Fit compares nothing unless Large is more than Small.
-	return time.Duration(math.Round(float64(minGrowth) * float64(sizes.Prod) / float64(sizes.Large-sizes.Small)))
+	return time.Duration(math.Round(float64(atLarge) * float64(sizes.Prod) / float64(sizes.Large)))
 }
 
 // At returns the estimate for a table of rows rows.

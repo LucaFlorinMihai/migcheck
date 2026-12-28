@@ -14,10 +14,7 @@ const (
 	customers = "public.customers"
 )
 
-var (
-	big    = SampleSizes(50_000_000, 1_000_000)
-	medium = SampleSizes(5_000_000, 1_000_000)
-)
+var big = SampleSizes(50_000_000, 1_000_000)
 
 func lock(table, mode string) observe.Lock { return observe.Lock{Table: table, Mode: mode} }
 
@@ -381,7 +378,7 @@ func TestChangedThenLockedWarning(t *testing.T) {
 			[]string{ofCustomers, ofOrders}},
 	}
 	for _, tt := range tests {
-		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: medium, customers: medium})
+		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: big, customers: big})
 
 		if !slices.Equal(r.Warnings, tt.warnings) {
 			t.Errorf("%s: warnings = %q, want %q", tt.name, r.Warnings, tt.warnings)
@@ -399,7 +396,7 @@ func TestChangedThenLockedInOneRun(t *testing.T) {
 		"small": {append(slices.Clone(plain), one[0]), plain},
 		"large": {plain, append(slices.Clone(plain), one[0])},
 	} {
-		r := evaluate(volumes[0], volumes[1], map[string]Sizes{orders: medium})
+		r := evaluate(volumes[0], volumes[1], map[string]Sizes{orders: big})
 
 		if len(r.Warnings) != 1 {
 			t.Errorf("%s: warnings = %q, want one", name, r.Warnings)
@@ -407,34 +404,86 @@ func TestChangedThenLockedInOneRun(t *testing.T) {
 	}
 }
 
-// A growth too small to see between the volumes can be more than the limit in
-// production, and then an OK has to say so.
-func TestUnseenGrowthIsReported(t *testing.T) {
-	add := stmt("ALTER TABLE orders ADD COLUMN c int", 5*time.Millisecond, lock(orders, "AccessExclusiveLock"))
-	again := stmt("ALTER TABLE orders ADD COLUMN d int", 5*time.Millisecond)
-	harmless := observe.Lock{Table: orders, Mode: "ShareUpdateExclusiveLock", Held: 20 * time.Millisecond}
-	slow := stmt("LOCK TABLE orders", 2*time.Second, lock(orders, "AccessExclusiveLock"))
+// measuredRuns returns a run of one unit for each of the statements.
+func measuredRuns(tx bool, statements ...observe.Statement) []observe.Run {
+	all := make([]observe.Run, len(statements))
+	for i, s := range statements {
+		all[i] = observe.Run{Units: []observe.Unit{{Tx: tx, Statements: []observe.Statement{s}}}}
+	}
+	return all
+}
+
+// altered returns runs of a statement that locks orders in a transaction.
+func altered(durations ...time.Duration) []observe.Run {
+	var statements []observe.Statement
+	for _, d := range durations {
+		statements = append(statements, stmt("ALTER TABLE orders", d, lock(orders, "AccessExclusiveLock")))
+	}
+	return measuredRuns(true, statements...)
+}
+
+// sampled returns a statement outside a transaction that took d and whose lock
+// of mode was seen for held, or missed if held is 0.
+func sampled(mode string, d, held time.Duration) observe.Statement {
+	s := stmt("REINDEX TABLE orders", d)
+	if held > 0 {
+		s.Locks = []observe.Lock{{Table: orders, Mode: mode, Held: held}}
+	}
+	return s
+}
+
+// An OK has to say so if the measurements cannot rule out that a lock which
+// blocks is held for more than the limit in production.
+func TestUncertainOK(t *testing.T) {
+	const exclusive = "AccessExclusiveLock"
+	ms := time.Millisecond
+	twice := func(first, second time.Duration) []observe.Run {
+		return runs(true,
+			stmt("ALTER TABLE orders ADD c int", first, lock(orders, exclusive)),
+			stmt("ALTER TABLE orders ADD d int", second))
+	}
+	missed := sampled(exclusive, 8*ms, 0)
+	slowRead := sampled(exclusive, 40*ms, 0)
+	slowRead.Blind = 30 * ms
+	held := sampled(exclusive, 40*ms, 30*ms)
 	tests := []struct {
-		name string
-		runs []observe.Run
-		prod int64
-		want string // in the only warning, or "" for none
+		name         string
+		small, large []observe.Run
+		prod         int64
+		want         string // in the only warning, or "" for none
 	}{
-		{"near", runs(true, add), 50_000_000, ""},
-		{"far", runs(true, add), 100_000_000, "1.3s"},
-		// Both may grow, and the lock of the first is held during the second.
-		{"two statements", runs(true, add, again), 50_000_000, "1.3s"},
-		{"lock that lets queries in", runs(false, stmt("CREATE INDEX CONCURRENTLY ON orders (c)",
-			20*time.Millisecond, harmless)), 1_000_000_000, ""},
-		{"already blocks", runs(true, slow), 1_000_000_000, ""},
+		{"growing and constant statement", twice(5*ms, 5*ms), twice(17*ms, 14*ms), 50_000_000, "for 1.55s"},
+		{"long constant statement", altered(600 * ms), altered(609 * ms), 50_000_000, "for 30.45s"},
+		{"late small runs", altered(57*ms, 62*ms, 90*ms), altered(65*ms, 66*ms, 67*ms), 50_000_000, "for 3.25s"},
+		{"sampled lock missed in the small run", measuredRuns(false, missed), measuredRuns(false, held),
+			50_000_000, "for 2s"},
+		{"sampled lock seen by some small runs",
+			measuredRuns(false, sampled(exclusive, 7*ms, 0), sampled(exclusive, 7*ms, 10*ms), sampled(exclusive, 7*ms, 0)),
+			measuredRuns(false, sampled(exclusive, 25*ms, 20*ms), sampled(exclusive, 25*ms, 20*ms), sampled(exclusive, 25*ms, 20*ms)),
+			50_000_000, "for 1.25s"},
+		// Only one large run saw it, and another could have missed 30ms.
+		{"sampled lock and a slow read", measuredRuns(false, missed, missed),
+			measuredRuns(false, held, slowRead), 50_000_000, "for 1.5s"},
+		{"just over the limit", altered(20*ms + 1), altered(20*ms + 1), 50_000_000,
+			"for 1.001s in production, more than the limit of 1s"},
+		// Measured: ADD COLUMN, with the slowest of the fastest large runs seen.
+		{"add column at 50M", altered(6531*time.Microsecond, 36715*time.Microsecond, 5480*time.Microsecond),
+			altered(8854*time.Microsecond, 34315*time.Microsecond, 10276*time.Microsecond), 50_000_000, ""},
+		{"add column at 100M", altered(6531*time.Microsecond, 36715*time.Microsecond, 5480*time.Microsecond),
+			altered(8854*time.Microsecond, 34315*time.Microsecond, 10276*time.Microsecond), 100_000_000, ""},
+		{"add column at 300M", altered(4 * ms), altered(4 * ms), 300_000_000, "for 1.2s"},
+		{"lock that lets queries in",
+			measuredRuns(false, sampled("ShareUpdateExclusiveLock", 40*ms, 30*ms)),
+			measuredRuns(false, sampled("ShareUpdateExclusiveLock", 40*ms, 30*ms)), 1_000_000_000, ""},
+		{"already blocks", altered(2 * time.Second), altered(2 * time.Second), 1_000_000_000, ""},
 	}
 	for _, tt := range tests {
-		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: SampleSizes(tt.prod, 1_000_000)})
+		r := evaluate(tt.small, tt.large, map[string]Sizes{orders: SampleSizes(tt.prod, 1_000_000)})
 		switch {
 		case tt.want == "" && len(r.Warnings) != 0:
 			t.Errorf("%s: warnings = %q, want none", tt.name, r.Warnings)
 		case tt.want != "" && (r.Status != StatusOK || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], tt.want)):
-			t.Errorf("%s: status = %s, warnings = %q; want OK and one with %s", tt.name, r.Status, r.Warnings, tt.want)
+			t.Errorf("%s: status = %s, warnings = %q; want OK and one %q", tt.name, r.Status, r.Warnings, tt.want)
 		}
 	}
 }

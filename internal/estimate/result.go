@@ -30,7 +30,6 @@ type LockReport struct {
 	Table, Mode               string
 	BlocksReads, BlocksWrites bool
 	Estimate                  time.Duration
-	unseen                    time.Duration // growth that Estimate can lack
 }
 
 // StatementReport is what one statement of the migration is expected to do.
@@ -44,8 +43,10 @@ type StatementReport struct {
 	Sizes                  Sizes
 	Small, Large, Estimate time.Duration // Small and Large are measured medians
 	Grows                  bool
-	Sampled                bool          // ran outside a transaction, so lock times were sampled
-	unseen                 time.Duration // growth that Estimate can lack
+	Sampled                bool // ran outside a transaction, so lock times were sampled
+	// worst is the longest that the statement can take in production, as far as
+	// the measurements can tell.
+	worst time.Duration
 }
 
 // LoadReport is what happened to the traffic that ran during the migration.
@@ -106,11 +107,15 @@ func Evaluate(in Input) Result {
 	result := Result{Migration: in.Migration, Status: StatusOK, MaxBlock: in.MaxBlock}
 	unsized := map[string]bool{}
 	locked := map[string]bool{} // by the statements evaluated so far
+	var worst time.Duration     // the longest that a lock which blocks can be held in production
 	for u, unit := range in.Large[0].Units {
-		reports, sampled := evaluateUnit(in, u, locked, unsized)
+		reports, sampled, sampledWorst := evaluateUnit(in, u, locked, unsized)
 		result.longestBlock = max(result.longestBlock, sampled)
+		worst = max(worst, sampledWorst)
 		if unit.Tx {
-			result.longestBlock = max(result.longestBlock, holdUntilCommit(reports))
+			measured, committed := holdUntilCommit(reports)
+			result.longestBlock = max(result.longestBlock, measured)
+			worst = max(worst, committed)
 		}
 		result.Statements = append(result.Statements, reports...)
 	}
@@ -132,22 +137,18 @@ func Evaluate(in Input) Result {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("%s is changed and then locked in the same transaction: "+
 			"queries that change the same rows can deadlock with it", table))
 	}
-	var unseen time.Duration // the most that a lock which blocks can lack
 	for _, s := range result.Statements {
 		for _, l := range s.Locks {
-			if !l.BlocksReads && !l.BlocksWrites {
-				continue
-			}
-			unseen = max(unseen, l.unseen)
-			if l.Estimate > in.MaxBlock {
+			if (l.BlocksReads || l.BlocksWrites) && l.Estimate > in.MaxBlock {
 				result.Status = StatusBlocks
 			}
 		}
 	}
-	if result.Status == StatusOK && unseen > in.MaxBlock {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("this OK is not certain: a growth of up to %v between "+
-			"the measured volumes counts as noise, which in production can be %v, more than the limit of %v",
-			minGrowth, unseen.Round(100*time.Millisecond), in.MaxBlock))
+	if result.Status == StatusOK && worst > in.MaxBlock {
+		// Rounded up, so that it does not read as the limit itself.
+		shown := (worst + time.Millisecond - 1).Truncate(time.Millisecond)
+		result.Warnings = append(result.Warnings, fmt.Sprintf("this OK is not certain: the measurements cannot rule out "+
+			"that a lock which blocks is held for %v in production, more than the limit of %v", shown, in.MaxBlock))
 	}
 	return result
 }
@@ -198,9 +199,10 @@ func Relocks(unit observe.Unit) []Relock {
 // evaluateUnit reports on the statements of unit u, each on its own. It adds to
 // locked the tables that they lock, and to unsized those of them that have no
 // size. Outside a transaction, longestBlock is the longest that a lock which
-// blocks was seen at the large volume.
+// blocks was seen at the large volume, and worst the longest that one can be held
+// in production.
 func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []StatementReport,
-	longestBlock time.Duration) {
+	longestBlock, worst time.Duration) {
 	unit := in.Large[0].Units[u]
 	for i, first := range unit.Statements {
 		small, large := measured(in.Small, u, i), measured(in.Large, u, i)
@@ -235,7 +237,8 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		model := Fit(report.Sizes.Small, report.Sizes.Large, durations(small), durations(large))
 		report.Estimate = model.At(report.Sizes.Prod)
 		report.Grows = model.Grows
-		report.unseen = model.unseen(report.Sizes)
+		// Runs are only ever late, so the fastest large one bounds the time there.
+		report.worst = max(report.Estimate, worstCase(slices.Min(durations(large)), report.Sizes))
 
 		for _, key := range slices.SortedFunc(maps.Keys(modes), compareLocks) {
 			l := LockReport{Table: key.Table, Mode: key.Mode}
@@ -244,37 +247,38 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 			if !unit.Tx {
 				held := Fit(report.Sizes.Small, report.Sizes.Large, heldTimes(small, key), heldTimes(large, key))
 				l.Estimate = held.At(report.Sizes.Prod)
-				l.unseen = held.unseen(report.Sizes)
 				if l.BlocksReads || l.BlocksWrites {
 					longestBlock = max(longestBlock, median(heldTimes(large, key)))
+					atLarge := slices.Min(heldAtMost(large, key))
+					worst = max(worst, l.Estimate, worstCase(atLarge, report.Sizes))
 				}
 			}
 			report.Locks = append(report.Locks, l)
 		}
 		reports = append(reports, report)
 	}
-	return reports, longestBlock
+	return reports, longestBlock, worst
 }
 
 // holdUntilCommit sets the estimate of each lock of a transaction to the time
-// from its statement to the last one, and what it can lack to the sum of what
-// those statements can. It returns the longest of those times, as
-// measured at the large volume, of the locks which block.
-func holdUntilCommit(reports []StatementReport) (longestBlock time.Duration) {
-	var rest, measured, unseen time.Duration
+// from its statement to the last one. Of the locks which block, it returns the
+// longest of those times as measured at the large volume, and the longest that
+// one can be held in production: the worst cases of the same statements.
+func holdUntilCommit(reports []StatementReport) (longestBlock, worst time.Duration) {
+	var rest, measured, atWorst time.Duration
 	for i := len(reports) - 1; i >= 0; i-- {
 		rest += reports[i].Estimate
 		measured += reports[i].Large
-		unseen += reports[i].unseen
+		atWorst += reports[i].worst
 		for j, l := range reports[i].Locks {
 			reports[i].Locks[j].Estimate = rest
-			reports[i].Locks[j].unseen = unseen
 			if l.BlocksReads || l.BlocksWrites {
 				longestBlock = max(longestBlock, measured)
+				worst = max(worst, atWorst)
 			}
 		}
 	}
-	return longestBlock
+	return longestBlock, worst
 }
 
 // measured returns statement i of unit u as each run saw it.
@@ -305,6 +309,26 @@ func heldTimes(statements []observe.Statement, key observe.Lock) []time.Duration
 		}
 	}
 	return held
+}
+
+// heldAtMost returns for each run the longest that the lock can have been held
+// by its statement, which ran outside a transaction. Sampling missed less than
+// Blind of it before the first read that saw it and after the last one, or all of
+// a lock held for less than that. It was never held longer than the statement ran.
+func heldAtMost(statements []observe.Statement, key observe.Lock) []time.Duration {
+	atMost := make([]time.Duration, len(statements))
+	for i, s := range statements {
+		blind := max(s.Blind, observe.SampleInterval)
+		atMost[i] = blind
+		for _, l := range s.Locks {
+			if l.Table == key.Table && l.Mode == key.Mode {
+				// Held counts one interval on top of the time from read to read.
+				atMost[i] = l.Held - observe.SampleInterval + 2*blind
+			}
+		}
+		atMost[i] = min(atMost[i], s.Duration)
+	}
+	return atMost
 }
 
 // candidates returns the tables that sql may work on: the ones it newly locks

@@ -285,12 +285,8 @@ the difference between your machine and your production server.
   still be OK.
 - `REINDEX TABLE` is shown as "blocks writes". It also locks the indexes, so reads
   of the table wait too.
-- For a view, only `ACCESS EXCLUSIVE` counts as a lock that blocks.
-  `CREATE TRIGGER` on a view makes the writes through it wait, and is not counted.
-- **Work that reads only materialized views is not scaled to production.** That is
-  a `CLUSTER` of one, or the refresh of one that reads others but no table. They
-  also hold no rows here unless the migration or the seed refreshes them, so the
-  work can look instant and the verdict can be OK.
+- Inside a function or a `DO` block, a `REINDEX` of a materialized view, or a
+  `CLUSTER` of one without rows, is not noticed, and the verdict can be OK.
 - Views, and tables without a primary key, get no queries.
 
 **Data generation**
@@ -317,11 +313,16 @@ the difference between your machine and your production server.
   - a role: add `CREATE ROLE name;` to the end of the schema file, with `SUPERUSER`
     if the migration uses `SET ROLE`;
   - an extension that the `postgres` image does not have;
-  - the rows of a materialized view, for `REFRESH MATERIALIZED VIEW CONCURRENTLY`:
-    add a plain `REFRESH MATERIALIZED VIEW name;` to the end of the schema file.
-    Other statements that read a view without rows end in FAILS;
+  - the rows of a materialized view that it reads, or refreshes with
+    `CONCURRENTLY`: add `REFRESH MATERIALIZED VIEW public.name;` to the end of the
+    schema file. That does not help in the case of the next point;
   - the name of your database, as in `GRANT ... ON DATABASE`, `ALTER DATABASE` or
     `REINDEX DATABASE name`.
+- **Materialized views have no size here, not even with `--seed`.** A migration
+  that would be OK gives code 2 if it reads, indexes or rebuilds one while it holds
+  a lock that blocks. Examples are the refresh of a view that reads another
+  materialized one, a `CLUSTER` or `REINDEX` of one, and a `DROP VIEW` followed by a
+  query of one in the same transaction. Give such a query a transaction of its own.
 
 **GitHub Action**
 

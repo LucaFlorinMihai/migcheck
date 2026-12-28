@@ -335,7 +335,7 @@ func (g *generator) value(t Table, column, row string, seen []string) (string, e
 			continue
 		}
 		parent := g.tables[fk.RefTable]
-		index := fmt.Sprintf("((%s - 1) %% %d + 1)", row, g.rows[fk.RefTable])
+		index := cycle(row, g.rows[fk.RefTable])
 		if stride > 1 {
 			index = fmt.Sprintf("(((%s - 1) / %d) %% %d + 1)", row, stride, g.rows[fk.RefTable])
 		}
@@ -372,14 +372,15 @@ func baseType(c Column) string {
 
 // expression returns the SQL expression for the value of c in the row whose
 // number is the expression row, and how many rows get distinct values. It
-// reports false for a type that is not supported.
+// reports false for a type that is not supported. Numbers are more than 0,
+// because many columns have a CHECK that wants that.
 func expression(c Column, row string) (value string, distinct int64, ok bool) {
 	const unlimited = math.MaxInt64
 	switch kind := baseType(c); kind {
 	case "smallint":
-		return fmt.Sprintf("(%s %% %d)::smallint", row, math.MaxInt16), math.MaxInt16, true
+		return cycle(row, math.MaxInt16) + "::smallint", math.MaxInt16, true
 	case "integer":
-		return fmt.Sprintf("(%s %% %d)::integer", row, math.MaxInt32), math.MaxInt32, true
+		return cycle(row, math.MaxInt32) + "::integer", math.MaxInt32, true
 	case "bigint":
 		return row, unlimited, true
 	case "numeric":
@@ -388,8 +389,8 @@ func expression(c Column, row string) (value string, distinct int64, ok bool) {
 		if n, _ := fmt.Sscanf(c.Type, "numeric(%d,%d)", &precision, &scale); n == 2 {
 			precision = min(precision, 9)
 		}
-		distinct = int64(math.Pow10(precision))
-		return fmt.Sprintf("((%s %% %d)::numeric * 1e%d)", row, distinct, -scale), distinct, true
+		distinct = int64(math.Pow10(precision)) - 1 // the largest number of so many digits
+		return fmt.Sprintf("(%s::numeric * 1e%d)", cycle(row, distinct), -scale), distinct, true
 	case "real":
 		return row + "::real", 1 << 24, true
 	case "double precision":
@@ -423,6 +424,11 @@ func expression(c Column, row string) (value string, distinct int64, ok bool) {
 		return fmt.Sprintf("pg_catalog.decode(pg_catalog.md5(%s::text), 'hex')", row), unlimited, true
 	}
 	return "", 0, false
+}
+
+// cycle returns the expression that counts the rows from 1 to n, over and over.
+func cycle(row string, n int64) string {
+	return fmt.Sprintf("((%s - 1) %% %d + 1)", row, n)
 }
 
 // spread returns the expression (row * step) % span, which does not overflow a

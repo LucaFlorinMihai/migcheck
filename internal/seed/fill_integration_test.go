@@ -130,6 +130,23 @@ func TestCommonTypes(t *testing.T) {
 	want(t, conn, "SELECT count(DISTINCT i) FROM types", n)
 }
 
+// A quantity or a price is often checked to be more than 0, also in a table with
+// more rows than its type has values.
+func TestNumbersArePositive(t *testing.T) {
+	const rows = 100_000
+	conn := database(t, `CREATE TABLE t (
+		a smallint CHECK (a > 0), b numeric(5,2) CHECK (b > 0), c numeric(2,2) CHECK (c > 0),
+		d int CHECK (d > 0), e numeric CHECK (e > 0))`)
+
+	mustGenerate(t, conn, map[string]int64{"public.t": rows}, "public.t")
+
+	want(t, conn, "SELECT count(*) FROM t", rows)
+	// The largest value of each type is used too.
+	want(t, conn, "SELECT count(*) FROM t WHERE a = 32767", 3)
+	want(t, conn, "SELECT count(*) FROM t WHERE b = 999.99", 1)
+	want(t, conn, "SELECT count(DISTINCT c) FROM t", 99)
+}
+
 // The same schema must get the same data every time, or two runs of the tool
 // would measure different things.
 func TestDeterministic(t *testing.T) {
@@ -339,6 +356,8 @@ func TestUnsupported(t *testing.T) {
 			parts: []string{"public.t", "column code", "1000"}},
 		{name: "smallint key", schema: "CREATE TABLE t (id smallint PRIMARY KEY)",
 			rows: map[string]int64{"public.t": 40_000}, parts: []string{"public.t", "column id", "40000"}},
+		{name: "numeric key", schema: "CREATE TABLE t (id numeric(5,2) PRIMARY KEY)",
+			rows: map[string]int64{"public.t": 100_000}, parts: []string{"public.t", "column id", "only 99999 distinct"}},
 		{name: "date key", schema: "CREATE TABLE t (day date PRIMARY KEY)",
 			rows: map[string]int64{"public.t": 40_000}, parts: []string{"public.t", "column day", "40000"}},
 		{name: "boolean key", schema: "CREATE TABLE t (b boolean UNIQUE)",

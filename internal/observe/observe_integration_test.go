@@ -318,6 +318,38 @@ func TestViewRowsOfNextUnit(t *testing.T) {
 	}
 }
 
+// Only a view that has had no data since before the migration can have some in
+// production.
+func TestUnfilledViews(t *testing.T) {
+	const create = "CREATE MATERIALIZED VIEW made AS SELECT id FROM parent WITH NO DATA"
+	alone := func(sql string) migration.Unit {
+		return migration.Unit{Statements: []string{sql}, Tx: true, Alone: true}
+	}
+	tests := []struct {
+		units []migration.Unit
+		want  []string
+	}{
+		{[]migration.Unit{alone("SELECT * FROM dry")}, []string{"dry"}},
+		{[]migration.Unit{inTx("ALTER MATERIALIZED VIEW dry RENAME TO wet", "REINDEX TABLE wet", "SELECT * FROM wet")}, []string{"wet"}},
+		{[]migration.Unit{inTx(create, "SELECT * FROM made")}, []string{"dry"}},
+		{[]migration.Unit{inTx("REFRESH MATERIALIZED VIEW dry WITH NO DATA"), alone("SELECT * FROM dry")}, nil},
+		{[]migration.Unit{inTx("DROP MATERIALIZED VIEW dry", "CREATE MATERIALIZED VIEW dry AS SELECT 1 WITH NO DATA", "SELECT * FROM dry")}, nil},
+		{[]migration.Unit{inTx("REFRESH MATERIALIZED VIEW parent_ids WITH NO DATA", "SELECT * FROM parent_ids")}, []string{"dry"}},
+	}
+	for _, tt := range tests {
+		_, err := Migrate(context.Background(), newDB(t), tt.units)
+
+		var failed *MigrationError
+		if !errors.As(err, &failed) {
+			t.Fatalf("%+v: error = %v, want a *MigrationError", tt.units, err)
+		}
+		last := tt.units[len(tt.units)-1]
+		if !slices.Equal(failed.Unfilled, tt.want) || failed.Alone != last.Alone {
+			t.Errorf("%+v: Unfilled = %q, Alone = %t; want %q, %t", tt.units, failed.Unfilled, failed.Alone, tt.want, last.Alone)
+		}
+	}
+}
+
 func TestConcurrently(t *testing.T) {
 	run := migrate(t, outsideTx("CREATE INDEX CONCURRENTLY i ON t(v)"))
 

@@ -89,8 +89,13 @@ func (r Run) Tables() []string {
 // MigrationError is an error caused by the migration itself, as opposed to one
 // that kept the tool from measuring it.
 type MigrationError struct {
-	SQL string // the failing statement, or COMMIT
-	Err error
+	SQL   string // the failing statement, or COMMIT
+	Err   error
+	Alone bool // of the migration.Unit
+	// Unfilled are the materialized views that had no data before the migration,
+	// nor anything done about it before the statement, by their name without the
+	// schema.
+	Unfilled []string
 }
 
 func (e *MigrationError) Error() string {
@@ -130,6 +135,10 @@ func Migrate(ctx context.Context, dsn string, units []migration.Unit) (Run, erro
 			unit, err = o.outsideTransaction(ctx, u.Statements)
 		}
 		if err != nil {
+			var failure *MigrationError
+			if errors.As(err, &failure) {
+				failure.Alone, failure.Unfilled = u.Alone, o.unfilled()
+			}
 			return Run{}, err
 		}
 		run.Units = append(run.Units, unit)
@@ -169,7 +178,8 @@ type table struct {
 	name         string
 	view         bool   // or a materialized view
 	materialized bool   // a materialized view
-	filenode     uint32 // as of the last statement; not kept for views
+	populated    bool   // not a materialized view without data
+	filenode     uint32 // as of the last statement; for views, as before the migration
 }
 
 // snapshot lists the tables and views by oid. Locks are matched against this
@@ -178,7 +188,7 @@ type table struct {
 func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	rows, err := conn.Query(ctx, `
 		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'), c.relkind = 'm',
-			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
+			c.relispopulated, COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
@@ -188,9 +198,9 @@ func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	tables := map[uint32]*table{}
 	var oid, filenode uint32
 	var name string
-	var view, materialized bool
-	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode}, func() error {
-		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode}
+	var view, materialized, populated bool
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &populated, &filenode}, func() error {
+		tables[oid] = &table{name: name, view: view, materialized: materialized, populated: populated, filenode: filenode}
 		return nil
 	})
 	return tables, err
@@ -441,8 +451,10 @@ func (o *observer) viewRows(ctx context.Context, s Statement) ([]string, error) 
 
 // viewState is what the migration's connection sees of a materialized view.
 type viewState struct {
-	scans int64 // of it and its indexes since the database was made
-	named bool  // by one of the names given to readViews
+	name     string // without the schema
+	filenode uint32
+	scans    int64 // of it and its indexes since the database was made
+	named    bool  // by one of the names given to readViews
 }
 
 // readViews sets o.views to the materialized views that exist now. A unit has to
@@ -450,7 +462,7 @@ type viewState struct {
 // that the parallel workers of a transaction made can show only after it.
 func (o *observer) readViews(ctx context.Context, names []string) error {
 	rows, err := o.conn.Query(ctx, `
-		SELECT c.oid,
+		SELECT c.oid, c.relname, COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0),
 			(pg_catalog.pg_stat_get_numscans(c.oid) + pg_catalog.pg_stat_get_xact_numscans(c.oid) + COALESCE((
 				SELECT pg_catalog.sum(pg_catalog.pg_stat_get_numscans(i.indexrelid)
 					+ pg_catalog.pg_stat_get_xact_numscans(i.indexrelid))
@@ -463,7 +475,7 @@ func (o *observer) readViews(ctx context.Context, names []string) error {
 	views := map[uint32]viewState{}
 	var oid uint32
 	var state viewState
-	_, err = pgx.ForEachRow(rows, []any{&oid, &state.scans, &state.named}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&oid, &state.name, &state.filenode, &state.scans, &state.named}, func() error {
 		views[oid] = state
 		return nil
 	})
@@ -472,6 +484,19 @@ func (o *observer) readViews(ctx context.Context, names []string) error {
 	}
 	o.views = views
 	return nil
+}
+
+// unfilled returns the MigrationError.Unfilled of a statement that fails now. A
+// refresh gives the view a new file, also one WITH NO DATA.
+func (o *observer) unfilled() []string {
+	var names []string
+	for oid, state := range o.views {
+		if t := o.tables[oid]; t != nil && !t.populated && t.filenode == state.filenode {
+			names = append(names, state.name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // lock returns the Lock for k, which is on a table or view of the snapshot.

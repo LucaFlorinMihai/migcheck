@@ -235,6 +235,43 @@ func TestRowsOfMaterializedViews(t *testing.T) {
 	}
 }
 
+// What the migration itself breaks fails in production too. What only the empty
+// database breaks says nothing about it.
+func TestFailsForItsOwnReasons(t *testing.T) {
+	const (
+		schema = "CREATE TABLE orders (id int PRIMARY KEY, amount int NOT NULL); " +
+			"CREATE MATERIALIZED VIEW totals AS SELECT id FROM orders WITH NO DATA; CREATE UNIQUE INDEX ON totals (id);"
+		create = "CREATE MATERIALIZED VIEW mine AS SELECT id FROM orders WITH NO DATA; CREATE UNIQUE INDEX ON mine (id); "
+		commit = "DO $$ BEGIN UPDATE orders SET amount = 1; COMMIT; END $$;"
+	)
+	tests := []struct {
+		name, sql string
+		tx        migration.TxMode
+		want      string // in the error, or "" for FAILS
+	}{
+		{"own view", create + "REFRESH MATERIALIZED VIEW CONCURRENTLY mine", migration.TxSingle, ""},
+		{"read of an emptied view", "REFRESH MATERIALIZED VIEW totals WITH NO DATA; SELECT * FROM totals", migration.TxNone, ""},
+		{"dumped view next to an own one", create + "REFRESH MATERIALIZED VIEW CONCURRENTLY totals", migration.TxNone,
+			"add a REFRESH MATERIALIZED VIEW of it"},
+		{"COMMIT in a block of the file", "BEGIN; " + commit + " COMMIT;", migration.TxNone, ""},
+		{"COMMIT outside the blocks of the file", "BEGIN; ALTER TABLE orders ADD c int; COMMIT; " + commit, migration.TxSingle,
+			"cannot be measured"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Run(context.Background(), Config{
+				Name: "migration.sql", Migration: tt.sql, Schema: schema,
+				Tx: tt.tx, MaxBlock: time.Second, PGVersion: "17", SampleLarge: 1000,
+			}, io.Discard)
+			if tt.want != "" {
+				wantError(t, result, err, tt.want)
+				return
+			}
+			wantWarnings(t, result, err, estimate.StatusFails)
+		})
+	}
+}
+
 // ticketSchema has the columns that the filters of the tests need.
 const ticketSchema = `
 CREATE TABLE orders (id int PRIMARY KEY, status int NOT NULL, state text NOT NULL, created_at timestamptz NOT NULL);

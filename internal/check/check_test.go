@@ -231,41 +231,54 @@ func TestGeneratedRows(t *testing.T) {
 // A migration that only lacks what the throwaway server cannot have, or that
 // only the measuring breaks, says nothing about production.
 func TestFailedOrNotMeasured(t *testing.T) {
+	const (
+		concurrently = "CONCURRENTLY cannot be used when the materialized view is not populated"
+		refresh      = "REFRESH MATERIALIZED VIEW CONCURRENTLY "
+		addRefresh   = "add a REFRESH MATERIALIZED VIEW of it, named with its schema, to the end of the --schema file"
+	)
+	// totals comes from the schema file. A view that the migration made or emptied
+	// is not in the list.
+	unfilled := []string{"other", "totals"}
 	tests := []struct {
-		name, code, message string
-		tx                  migration.TxMode
-		want                string // in the error, or "" for FAILS
+		name, sql, code, message string
+		alone                    bool
+		want                     string // in the error, or "" for FAILS
 	}{
-		{"role", "42704", `role "reporting" does not exist`, migration.TxSingle,
+		{"role", "SELECT 1", "42704", `role "reporting" does not exist`, false,
 			`add CREATE ROLE "reporting"; to the end of the --schema file`},
-		{"SET ROLE", "22023", `role "reporting" does not exist`, migration.TxSingle, `add CREATE ROLE "reporting";`},
-		{"role with quotes", "42704", `role "My "odd" role" does not exist`, migration.TxNone,
+		{"SET ROLE", "SELECT 1", "22023", `role "reporting" does not exist`, false, `add CREATE ROLE "reporting";`},
+		{"role with quotes", "SELECT 1", "42704", `role "My "odd" role" does not exist`, true,
 			`add CREATE ROLE "My ""odd"" role";`},
-		{"extension", "0A000", `extension "vector" is not available`, migration.TxSingle,
+		{"extension", "SELECT 1", "0A000", `extension "vector" is not available`, false,
 			`the postgres image does not have the extension "vector"`},
-		{"view without data", "0A000", "CONCURRENTLY cannot be used when the materialized view is not populated",
-			migration.TxSingle, "add a REFRESH MATERIALIZED VIEW of it, named with its schema, to the end of the --schema file"},
-		{"read of a view without data", "55000", `materialized view "totals" has not been populated`,
-			migration.TxSingle, "to the end of the --schema file. That does not help if a lock that blocks is held"},
-		{"database", "3D000", `database "shop" does not exist`, migration.TxSingle, "the database has another name here"},
-		{"REINDEX DATABASE", "0A000", "can only reindex the currently open database", migration.TxNone,
+		{"refresh of a dumped view", refresh + "totals", "0A000", concurrently, false, addRefresh},
+		{"refresh with a schema", refresh + `public."totals"`, "0A000", concurrently, false, addRefresh},
+		{"hidden refresh", "SELECT refresh_all()", "0A000", concurrently, false, addRefresh},
+		{"read of a dumped view", "SELECT 1", "55000", `materialized view "totals" has not been populated`, false,
+			"to the end of the --schema file. That does not help if a lock that blocks is held"},
+		{"database", "SELECT 1", "3D000", `database "shop" does not exist`, false, "the database has another name here"},
+		{"REINDEX DATABASE", "SELECT 1", "0A000", "can only reindex the currently open database", true,
 			"the database has another name here"},
-		{"COMMIT inside a statement", "2D000", "invalid transaction termination", migration.TxNone,
+		{"COMMIT inside a statement", "SELECT 1", "2D000", "invalid transaction termination", true,
 			"a DO block or procedure with its own COMMIT cannot be measured"},
 
-		{"COMMIT inside a transaction", "2D000", "invalid transaction termination", migration.TxSingle, ""},
-		{"other missing extension", "42704", `extension "vector" does not exist`, migration.TxSingle, ""},
-		{"type", "42704", `type "mood" does not exist`, migration.TxSingle, ""},
-		{"value", "22023", "0 is outside the valid range for parameter \"port\" (1 .. 65535)", migration.TxSingle, ""},
-		{"column of a view", "0A000", "cannot alter type of a column used by a view or rule", migration.TxSingle, ""},
-		{"view without a unique index", "55000", `cannot refresh materialized view "public.totals" concurrently`,
-			migration.TxSingle, ""},
-		{"message of the migration", "P0001", `role "reporting" does not exist`, migration.TxSingle, ""},
+		{"COMMIT inside a transaction", "SELECT 1", "2D000", "invalid transaction termination", false, ""},
+		{"refresh of an own view", refresh + "per_order", "0A000", concurrently, false, ""},
+		{"refresh of an own view with a like name", refresh + "public.my_totals", "0A000", concurrently, false, ""},
+		{"read of an own view", "SELECT 1", "55000", `materialized view "per_order" has not been populated`, false, ""},
+		{"other missing extension", "SELECT 1", "42704", `extension "vector" does not exist`, false, ""},
+		{"type", "SELECT 1", "42704", `type "mood" does not exist`, false, ""},
+		{"value", "SELECT 1", "22023", "0 is outside the valid range for parameter \"port\" (1 .. 65535)", false, ""},
+		{"column of a view", "SELECT 1", "0A000", "cannot alter type of a column used by a view or rule", false, ""},
+		{"view without a unique index", refresh + "totals", "55000", `cannot refresh materialized view "public.totals" concurrently`,
+			false, ""},
+		{"message of the migration", "SELECT 1", "P0001", `role "reporting" does not exist`, false, ""},
 	}
 	for _, tt := range tests {
-		failure := &observe.MigrationError{SQL: "SELECT 1", Err: &pgconn.PgError{Severity: "ERROR", Code: tt.code, Message: tt.message}}
+		failure := &observe.MigrationError{SQL: tt.sql, Alone: tt.alone, Unfilled: unfilled,
+			Err: &pgconn.PgError{Severity: "ERROR", Code: tt.code, Message: tt.message}}
 
-		result, err := failed(Config{Tx: tt.tx}, fmt.Errorf("run: %w", failure))
+		result, err := failed(Config{Tx: migration.TxSingle}, fmt.Errorf("run: %w", failure))
 
 		switch {
 		case tt.want == "":
@@ -273,9 +286,16 @@ func TestFailedOrNotMeasured(t *testing.T) {
 				t.Errorf("%s: result = %+v, error = %v; want FAILS", tt.name, result, err)
 			}
 		case err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), tt.message) ||
-			!strings.Contains(err.Error(), "statement: SELECT 1"):
+			!strings.Contains(err.Error(), "statement: "+tt.sql):
 			t.Errorf("%s: result = %+v, error = %v; want an error with %q, the message and the statement", tt.name, result, err, tt.want)
 		}
+	}
+
+	// Without such a view in the schema, a hidden refresh is of one that the
+	// migration made.
+	failure := &observe.MigrationError{SQL: "SELECT refresh_all()", Err: &pgconn.PgError{Code: "0A000", Message: concurrently}}
+	if result, err := failed(Config{}, failure); err != nil || result.Status != estimate.StatusFails {
+		t.Errorf("hidden refresh of an own view: result = %+v, error = %v; want FAILS", result, err)
 	}
 }
 

@@ -23,6 +23,7 @@ const (
 type Unit struct {
 	Statements []string
 	Tx         bool // false: exactly one statement that Postgres refuses inside a transaction
+	Alone      bool // one statement outside every transaction of the file; Tx still puts it in one, to read its locks
 }
 
 var (
@@ -80,7 +81,7 @@ func Parse(sql string, mode TxMode) ([]Unit, error) {
 		if inBlock {
 			block = append(block, s.sql)
 		} else {
-			units = append(units, Unit{Statements: []string{s.sql}, Tx: !refusedInTx(s.node)})
+			units = append(units, Unit{Statements: []string{s.sql}, Tx: !refusedInTx(s.node), Alone: true})
 		}
 	}
 	if inBlock {

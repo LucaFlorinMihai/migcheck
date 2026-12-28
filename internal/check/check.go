@@ -549,7 +549,7 @@ func failed(cfg Config, err error) (estimate.Result, error) {
 	if !errors.As(err, &failure) {
 		return estimate.Result{}, err
 	}
-	if reason := onlyHere(cfg, failure); reason != "" {
+	if reason := onlyHere(failure); reason != "" {
 		return estimate.Result{}, fmt.Errorf("%s\n%w", reason, failure)
 	}
 	result := estimate.Result{
@@ -578,7 +578,6 @@ var (
 	missingRole      = regexp.MustCompile(`^role "(.+)" does not exist$`)
 	missingExtension = regexp.MustCompile(`^extension "(.+)" is not available$`)
 	missingDatabase  = regexp.MustCompile(`^database ".+" does not exist$`)
-	viewWithoutData  = regexp.MustCompile(`^materialized view ".+" has not been populated$`)
 )
 
 // populateAdvice asks for the schema of the view because pg_dump empties the
@@ -589,8 +588,9 @@ const populateAdvice = "a schema dump has no data, so the materialized view is n
 // onlyHere returns why a migration that failed here can work in production, and
 // what to do about it, or "" if it would fail there too. The causes are how it
 // is run and what a schema dump does not carry. The messages are compared,
-// because their SQLSTATEs cover much more.
-func onlyHere(cfg Config, failure *observe.MigrationError) string {
+// because their SQLSTATEs cover much more. A view that the migration itself made
+// or left without data has none in production either.
+func onlyHere(failure *observe.MigrationError) string {
 	var err *pgconn.PgError
 	if !errors.As(failure, &err) {
 		return ""
@@ -598,9 +598,9 @@ func onlyHere(cfg Config, failure *observe.MigrationError) string {
 	role := missingRole.FindStringSubmatch(err.Message)
 	extension := missingExtension.FindStringSubmatch(err.Message)
 	switch {
-	// invalid_transaction_termination: observe wraps the statement in a
-	// transaction, which --tx none does not say of production.
-	case err.Code == "2D000" && cfg.Tx == migration.TxNone:
+	// invalid_transaction_termination: only observe puts the statement in a
+	// transaction.
+	case err.Code == "2D000" && failure.Alone:
 		return "a DO block or procedure with its own COMMIT cannot be measured: check the statement inside it on its own"
 	// undefined_object, or invalid_parameter_value from SET ROLE.
 	case role != nil && (err.Code == "42704" || err.Code == "22023"):
@@ -609,10 +609,13 @@ func onlyHere(cfg Config, failure *observe.MigrationError) string {
 	case extension != nil && err.Code == "0A000": // feature_not_supported
 		return fmt.Sprintf(`the postgres image does not have the extension "%s", so this migration cannot be measured`,
 			extension[1])
-	case err.Code == "0A000" && err.Message == "CONCURRENTLY cannot be used when the materialized view is not populated":
+	case err.Code == "0A000" && err.Message == "CONCURRENTLY cannot be used when the materialized view is not populated" &&
+		slices.ContainsFunc(failure.Unfilled, func(view string) bool { return mayRefresh(failure.SQL, view) }):
 		return populateAdvice
 	// object_not_in_prerequisite_state
-	case err.Code == "55000" && viewWithoutData.MatchString(err.Message):
+	case err.Code == "55000" && slices.ContainsFunc(failure.Unfilled, func(view string) bool {
+		return err.Message == fmt.Sprintf(`materialized view "%s" has not been populated`, view)
+	}):
 		return populateAdvice + ". That does not help if a lock that blocks is held while the view is read, " +
 			"because materialized views have no size here"
 	case err.Code == "0A000" && err.Message == "can only reindex the currently open database",
@@ -621,6 +624,17 @@ func onlyHere(cfg Config, failure *observe.MigrationError) string {
 			"check the migration without it"
 	}
 	return ""
+}
+
+// mayRefresh reports whether sql refreshes a materialized view with this name,
+// which has no schema, or is not a REFRESH and so hides which one it refreshes.
+func mayRefresh(sql, view string) bool {
+	if !strings.HasPrefix(strings.ToUpper(sql), "REFRESH") {
+		return true
+	}
+	// It was parsed before it ran, and names only the view.
+	names, _ := migration.TableNames(sql)
+	return slices.ContainsFunc(names, func(name string) bool { return name == view || strings.HasSuffix(name, "."+view) })
 }
 
 // deadlockedTraffic returns the result of a run whose migration succeeded only

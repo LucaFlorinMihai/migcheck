@@ -8,8 +8,11 @@ import (
 )
 
 func tx(statements ...string) Unit { return Unit{Statements: statements, Tx: true} }
-func noTx(statement string) Unit   { return Unit{Statements: []string{statement}, Tx: false} }
-func units(u ...Unit) []Unit       { return u }
+func alone(statement string) Unit {
+	return Unit{Statements: []string{statement}, Tx: true, Alone: true}
+}
+func noTx(statement string) Unit { return Unit{Statements: []string{statement}, Alone: true} }
+func units(u ...Unit) []Unit     { return u }
 
 func TestParse(t *testing.T) {
 	const two = "-- why\nALTER TABLE a ADD b int; ALTER TABLE a ADD c int;"
@@ -20,12 +23,12 @@ func TestParse(t *testing.T) {
 		want []Unit
 	}{
 		{"single keeps the file together", two, TxSingle, units(tx("ALTER TABLE a ADD b int", "ALTER TABLE a ADD c int"))},
-		{"none splits", two, TxNone, units(tx("ALTER TABLE a ADD b int"), tx("ALTER TABLE a ADD c int"))},
+		{"none splits", two, TxNone, units(alone("ALTER TABLE a ADD b int"), alone("ALTER TABLE a ADD c int"))},
 		{"concurrently has no tx", "CREATE INDEX CONCURRENTLY i ON a (b)", TxNone, units(noTx("CREATE INDEX CONCURRENTLY i ON a (b)"))},
 		{"concurrently stays in the single transaction", "CREATE INDEX CONCURRENTLY i ON a (b)", TxSingle, units(tx("CREATE INDEX CONCURRENTLY i ON a (b)"))},
-		{"own BEGIN wins", "BEGIN; SELECT 1; SELECT 2; COMMIT; SELECT 3;", TxSingle, units(tx("SELECT 1", "SELECT 2"), tx("SELECT 3"))},
+		{"own BEGIN wins", "BEGIN; SELECT 1; SELECT 2; COMMIT; SELECT 3;", TxSingle, units(tx("SELECT 1", "SELECT 2"), alone("SELECT 3"))},
 		{"statements outside own blocks are separate", "SELECT 1; SELECT 2; START TRANSACTION; SELECT 3; END; VACUUM a;", TxSingle,
-			units(tx("SELECT 1"), tx("SELECT 2"), tx("SELECT 3"), noTx("VACUUM a"))},
+			units(alone("SELECT 1"), alone("SELECT 2"), tx("SELECT 3"), noTx("VACUUM a"))},
 		{"refused statement inside own block stays there", "BEGIN; VACUUM a; COMMIT;", TxNone, units(tx("VACUUM a"))},
 		{"commit and chain opens the next block", "BEGIN; SELECT 1; COMMIT AND CHAIN; SELECT 2; SELECT 3; COMMIT;", TxNone,
 			units(tx("SELECT 1"), tx("SELECT 2", "SELECT 3"))},
@@ -86,7 +89,7 @@ func TestParseMarksStatementsRefusedInTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := units(Unit{Statements: []string{c.sql}, Tx: c.tx})
+			want := units(Unit{Statements: []string{c.sql}, Tx: c.tx, Alone: true})
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("Parse = %#v, want %#v", got, want)
 			}

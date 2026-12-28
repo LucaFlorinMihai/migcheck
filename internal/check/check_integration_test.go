@@ -121,7 +121,7 @@ func TestInspectResolvesNames(t *testing.T) {
 func TestTableLockedOnlyWithData(t *testing.T) {
 	result, err := runShop(t, `DO $$ BEGIN
 		IF EXISTS (SELECT 1 FROM orders) THEN LOCK TABLE customers; END IF;
-	END $$;`, migration.TxSingle, 1000, map[string]int64{"public.customers": 50_000})
+	END $$;`, migration.TxSingle, 1000, map[string]int64{"public.customers": 50_000, "public.orders": 1000})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

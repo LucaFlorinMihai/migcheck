@@ -30,6 +30,7 @@ type LockReport struct {
 	Table, Mode               string
 	BlocksReads, BlocksWrites bool
 	Estimate                  time.Duration
+	unseen                    time.Duration // growth that Estimate can lack
 }
 
 // StatementReport is what one statement of the migration is expected to do.
@@ -43,7 +44,8 @@ type StatementReport struct {
 	Sizes                  Sizes
 	Small, Large, Estimate time.Duration // Small and Large are measured medians
 	Grows                  bool
-	Sampled                bool // ran outside a transaction, so lock times were sampled
+	Sampled                bool          // ran outside a transaction, so lock times were sampled
+	unseen                 time.Duration // growth that Estimate can lack
 }
 
 // LoadReport is what happened to the traffic that ran during the migration.
@@ -130,12 +132,22 @@ func Evaluate(in Input) Result {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("%s is changed and then locked in the same transaction: "+
 			"queries that change the same rows can deadlock with it", table))
 	}
+	var unseen time.Duration // the most that a lock which blocks can lack
 	for _, s := range result.Statements {
 		for _, l := range s.Locks {
-			if (l.BlocksReads || l.BlocksWrites) && l.Estimate > in.MaxBlock {
+			if !l.BlocksReads && !l.BlocksWrites {
+				continue
+			}
+			unseen = max(unseen, l.unseen)
+			if l.Estimate > in.MaxBlock {
 				result.Status = StatusBlocks
 			}
 		}
+	}
+	if result.Status == StatusOK && unseen > in.MaxBlock {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("this OK is not certain: a growth of up to %v between "+
+			"the measured volumes counts as noise, which in production can be %v, more than the limit of %v",
+			minGrowth, unseen.Round(100*time.Millisecond), in.MaxBlock))
 	}
 	return result
 }
@@ -223,6 +235,7 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		model := Fit(report.Sizes.Small, report.Sizes.Large, durations(small), durations(large))
 		report.Estimate = model.At(report.Sizes.Prod)
 		report.Grows = model.Grows
+		report.unseen = model.unseen(report.Sizes)
 
 		for _, key := range slices.SortedFunc(maps.Keys(modes), compareLocks) {
 			l := LockReport{Table: key.Table, Mode: key.Mode}
@@ -231,6 +244,7 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 			if !unit.Tx {
 				held := Fit(report.Sizes.Small, report.Sizes.Large, heldTimes(small, key), heldTimes(large, key))
 				l.Estimate = held.At(report.Sizes.Prod)
+				l.unseen = held.unseen(report.Sizes)
 				if l.BlocksReads || l.BlocksWrites {
 					longestBlock = max(longestBlock, median(heldTimes(large, key)))
 				}
@@ -243,15 +257,18 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 }
 
 // holdUntilCommit sets the estimate of each lock of a transaction to the time
-// from its statement to the last one. It returns the longest of those times, as
+// from its statement to the last one, and what it can lack to the sum of what
+// those statements can. It returns the longest of those times, as
 // measured at the large volume, of the locks which block.
 func holdUntilCommit(reports []StatementReport) (longestBlock time.Duration) {
-	var rest, measured time.Duration
+	var rest, measured, unseen time.Duration
 	for i := len(reports) - 1; i >= 0; i-- {
 		rest += reports[i].Estimate
 		measured += reports[i].Large
+		unseen += reports[i].unseen
 		for j, l := range reports[i].Locks {
 			reports[i].Locks[j].Estimate = rest
+			reports[i].Locks[j].unseen = unseen
 			if l.BlocksReads || l.BlocksWrites {
 				longestBlock = max(longestBlock, measured)
 			}

@@ -14,7 +14,10 @@ const (
 	customers = "public.customers"
 )
 
-var big = SampleSizes(50_000_000, 1_000_000)
+var (
+	big    = SampleSizes(50_000_000, 1_000_000)
+	medium = SampleSizes(5_000_000, 1_000_000)
+)
 
 func lock(table, mode string) observe.Lock { return observe.Lock{Table: table, Mode: mode} }
 
@@ -331,7 +334,7 @@ func TestAddLoadLooksAtTheMeasuredTime(t *testing.T) {
 	migration := func(d time.Duration) []observe.Run {
 		return runs(true, stmt("ALTER TABLE orders ADD c int", d, lock(orders, "AccessExclusiveLock")))
 	}
-	r := evaluate(migration(time.Millisecond), migration(9*time.Millisecond), map[string]Sizes{orders: big})
+	r := evaluate(migration(time.Millisecond), migration(14*time.Millisecond), map[string]Sizes{orders: big})
 	if r.Status != StatusOK || r.Statements[0].Locks[0].Estimate < DelayedAfter {
 		t.Fatalf("status = %s, estimate = %v; want OK with a long estimate", r.Status, r.Statements[0].Locks[0].Estimate)
 	}
@@ -378,7 +381,7 @@ func TestChangedThenLockedWarning(t *testing.T) {
 			[]string{ofCustomers, ofOrders}},
 	}
 	for _, tt := range tests {
-		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: big, customers: big})
+		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: medium, customers: medium})
 
 		if !slices.Equal(r.Warnings, tt.warnings) {
 			t.Errorf("%s: warnings = %q, want %q", tt.name, r.Warnings, tt.warnings)
@@ -396,10 +399,42 @@ func TestChangedThenLockedInOneRun(t *testing.T) {
 		"small": {append(slices.Clone(plain), one[0]), plain},
 		"large": {plain, append(slices.Clone(plain), one[0])},
 	} {
-		r := evaluate(volumes[0], volumes[1], map[string]Sizes{orders: big})
+		r := evaluate(volumes[0], volumes[1], map[string]Sizes{orders: medium})
 
 		if len(r.Warnings) != 1 {
 			t.Errorf("%s: warnings = %q, want one", name, r.Warnings)
+		}
+	}
+}
+
+// A growth too small to see between the volumes can be more than the limit in
+// production, and then an OK has to say so.
+func TestUnseenGrowthIsReported(t *testing.T) {
+	add := stmt("ALTER TABLE orders ADD COLUMN c int", 5*time.Millisecond, lock(orders, "AccessExclusiveLock"))
+	again := stmt("ALTER TABLE orders ADD COLUMN d int", 5*time.Millisecond)
+	harmless := observe.Lock{Table: orders, Mode: "ShareUpdateExclusiveLock", Held: 20 * time.Millisecond}
+	slow := stmt("LOCK TABLE orders", 2*time.Second, lock(orders, "AccessExclusiveLock"))
+	tests := []struct {
+		name string
+		runs []observe.Run
+		prod int64
+		want string // in the only warning, or "" for none
+	}{
+		{"near", runs(true, add), 50_000_000, ""},
+		{"far", runs(true, add), 100_000_000, "1.3s"},
+		// Both may grow, and the lock of the first is held during the second.
+		{"two statements", runs(true, add, again), 50_000_000, "1.3s"},
+		{"lock that lets queries in", runs(false, stmt("CREATE INDEX CONCURRENTLY ON orders (c)",
+			20*time.Millisecond, harmless)), 1_000_000_000, ""},
+		{"already blocks", runs(true, slow), 1_000_000_000, ""},
+	}
+	for _, tt := range tests {
+		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: SampleSizes(tt.prod, 1_000_000)})
+		switch {
+		case tt.want == "" && len(r.Warnings) != 0:
+			t.Errorf("%s: warnings = %q, want none", tt.name, r.Warnings)
+		case tt.want != "" && (r.Status != StatusOK || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], tt.want)):
+			t.Errorf("%s: status = %s, warnings = %q; want OK and one with %s", tt.name, r.Status, r.Warnings, tt.want)
 		}
 	}
 }

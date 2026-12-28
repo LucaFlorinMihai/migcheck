@@ -121,7 +121,7 @@ func TestInspectResolvesNames(t *testing.T) {
 func TestTableLockedOnlyWithData(t *testing.T) {
 	result, err := runShop(t, `DO $$ BEGIN
 		IF EXISTS (SELECT 1 FROM orders) THEN LOCK TABLE customers; END IF;
-	END $$;`, migration.TxSingle, 1000, map[string]int64{"public.customers": 20_000_000})
+	END $$;`, migration.TxSingle, 1000, map[string]int64{"public.customers": 50_000})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestTableLockedOnlyWithData(t *testing.T) {
 		t.Errorf("warnings = %q, want none", result.Warnings)
 	}
 	if len(result.Statements) != 1 || result.Statements[0].SizeTable != "public.customers" ||
-		result.Statements[0].Sizes.Prod != 20_000_000 {
+		result.Statements[0].Sizes.Prod != 50_000 {
 		t.Errorf("statements = %+v, want one sized by public.customers", result.Statements)
 	}
 }

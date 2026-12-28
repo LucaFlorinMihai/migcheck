@@ -541,7 +541,13 @@ var (
 	missingRole      = regexp.MustCompile(`^role "(.+)" does not exist$`)
 	missingExtension = regexp.MustCompile(`^extension "(.+)" is not available$`)
 	missingDatabase  = regexp.MustCompile(`^database ".+" does not exist$`)
+	viewWithoutData  = regexp.MustCompile(`^materialized view ".+" has not been populated$`)
 )
+
+// populateAdvice asks for the schema of the view because pg_dump empties the
+// search_path at the start of its file.
+const populateAdvice = "a schema dump has no data, so the materialized view is not populated here: " +
+	"add a REFRESH MATERIALIZED VIEW of it, named with its schema, to the end of the --schema file"
 
 // onlyHere returns why a migration that failed here can work in production, and
 // what to do about it, or "" if it would fail there too. The causes are how it
@@ -567,8 +573,11 @@ func onlyHere(cfg Config, failure *observe.MigrationError) string {
 		return fmt.Sprintf(`the postgres image does not have the extension "%s", so this migration cannot be measured`,
 			extension[1])
 	case err.Code == "0A000" && err.Message == "CONCURRENTLY cannot be used when the materialized view is not populated":
-		return "a schema dump has no data, so the materialized view is not populated here: " +
-			"add a REFRESH MATERIALIZED VIEW of it to the end of the --schema file"
+		return populateAdvice
+	// object_not_in_prerequisite_state
+	case err.Code == "55000" && viewWithoutData.MatchString(err.Message):
+		return populateAdvice + ". That does not help if a lock that blocks is held while the view is read, " +
+			"because materialized views have no size here"
 	case err.Code == "0A000" && err.Message == "can only reindex the currently open database",
 		err.Code == "3D000" && missingDatabase.MatchString(err.Message): // invalid_catalog_name
 		return "the database has another name here, so a statement that names yours cannot be measured: " +

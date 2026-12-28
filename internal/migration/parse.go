@@ -100,9 +100,9 @@ func Parse(sql string, mode TxMode) ([]Unit, error) {
 	return units, nil
 }
 
-// RelationNames returns the tables and indexes that sql refers to, for the
-// statements that Postgres refuses inside a transaction (and their forms
-// without CONCURRENTLY). Names are schema-qualified only if the SQL is, and are
+// RelationNames returns the relations that sql refers to, for the statements that
+// Postgres refuses inside a transaction (and their forms without CONCURRENTLY),
+// ANALYZE and CLUSTER. Names are schema-qualified only if the SQL is, and are
 // quoted where Postgres needs it to read them back unchanged.
 func RelationNames(sql string) ([]string, error) {
 	statements, err := split(sql)
@@ -150,6 +150,8 @@ func RelationNames(sql string) ([]string, error) {
 					addRange(detach.Name)
 				}
 			}
+		case *pg_query.Node_ClusterStmt:
+			addRange(n.ClusterStmt.Relation)
 		case *pg_query.Node_VacuumStmt:
 			for _, rel := range n.VacuumStmt.Rels {
 				addRange(rel.GetVacuumRelation().GetRelation())
@@ -236,7 +238,7 @@ func refusedInTx(node *pg_query.Node) bool {
 			pg_query.ReindexObjectType_REINDEX_OBJECT_SYSTEM:
 			return true
 		}
-		return slices.ContainsFunc(n.ReindexStmt.Params, enablesConcurrently)
+		return enables(n.ReindexStmt.Params, "concurrently")
 	case *pg_query.Node_AlterTableStmt:
 		return slices.ContainsFunc(n.AlterTableStmt.Cmds, func(cmd *pg_query.Node) bool {
 			return detachPartition(cmd).GetConcurrent()
@@ -257,24 +259,26 @@ func detachPartition(cmd *pg_query.Node) *pg_query.PartitionCmd {
 	return c.GetDef().GetPartitionCmd()
 }
 
-// enablesConcurrently reports whether a REINDEX option turns CONCURRENTLY on.
-// Without a value it is on.
-func enablesConcurrently(param *pg_query.Node) bool {
-	option := param.GetDefElem()
-	if option.GetDefname() != "concurrently" {
-		return false
-	}
-	if option.Arg == nil {
+// enables reports whether options, as of REINDEX or VACUUM, turn the one with
+// this name on. Without a value it is on.
+func enables(options []*pg_query.Node, name string) bool {
+	return slices.ContainsFunc(options, func(node *pg_query.Node) bool {
+		option := node.GetDefElem()
+		if option.GetDefname() != name {
+			return false
+		}
+		if option.Arg == nil {
+			return true
+		}
+		if i := option.Arg.GetInteger(); i != nil {
+			return i.Ival != 0
+		}
+		switch strings.ToLower(option.Arg.GetString_().GetSval()) {
+		case "false", "off":
+			return false
+		}
 		return true
-	}
-	if i := option.Arg.GetInteger(); i != nil {
-		return i.Ival != 0
-	}
-	switch strings.ToLower(option.Arg.GetString_().GetSval()) {
-	case "false", "off":
-		return false
-	}
-	return true
+	})
 }
 
 var plainIdent = regexp.MustCompile(`^[a-z_][a-z0-9_$]*$`)

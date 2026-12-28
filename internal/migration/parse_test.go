@@ -151,6 +151,8 @@ func TestRelationNames(t *testing.T) {
 		{"ALTER TABLE app.events DETACH PARTITION app.events_2025 CONCURRENTLY", []string{"app.events", "app.events_2025"}},
 		{"VACUUM (ANALYZE) orders, app.items", []string{"orders", "app.items"}},
 		{"VACUUM", nil},
+		{`CLUSTER app."Totals" USING i`, []string{`app."Totals"`}},
+		{"CLUSTER", nil},
 		{"SELECT 1", nil},
 	}
 	for _, c := range cases {

@@ -35,6 +35,8 @@ INSERT INTO child VALUES (1);
 CREATE VIEW parents AS SELECT id FROM parent;
 CREATE MATERIALIZED VIEW parent_ids AS SELECT id FROM parent;
 CREATE UNIQUE INDEX ON parent_ids (id);
+CREATE MATERIALIZED VIEW dry AS SELECT id FROM parent WITH NO DATA;
+CREATE INDEX dry_id ON dry (id);
 `
 
 var (
@@ -230,6 +232,68 @@ func TestRefreshConcurrently(t *testing.T) {
 	wantLock(t, s, "public.parent_ids ExclusiveLock")
 	if got := locks(s); slices.Contains(got, "public.parent_ids AccessExclusiveLock") {
 		t.Errorf("locks of %q = %q, want none that blocks reads", s.SQL, got)
+	}
+}
+
+// A statement works on the rows of a materialized view whether or not it is the
+// first to lock it, and a view or index that is only defined reads nothing.
+func TestViewRows(t *testing.T) {
+	type step struct {
+		sql  string
+		want []string
+	}
+	ids, dry := []string{"public.parent_ids"}, []string{"public.dry"}
+	both := []string{"public.dry", "public.parent_ids"}
+	var units []migration.Unit
+	var want [][]string // of all statements
+	for _, s := range []step{{"VACUUM FULL dry", dry}, {"VACUUM FULL", both}, {"REINDEX SCHEMA public", both}, {"VACUUM FULL t", nil}} {
+		units, want = append(units, outsideTx(s.sql)), append(want, s.want)
+	}
+	for _, steps := range [][]step{
+		// Nothing is read here, because the condition is false.
+		{{"SELECT id FROM parent_ids WHERE (SELECT false)", ids}},
+		{{"CREATE TABLE made AS SELECT id FROM parent_ids WITH NO DATA", nil}},
+		// A refresh indexes the view that it fills, and compares with it if
+		// concurrent.
+		{{"REFRESH MATERIALIZED VIEW parent_ids", nil}},
+		{{"REFRESH MATERIALIZED VIEW CONCURRENTLY parent_ids", nil}},
+		{{"DO $$ BEGIN REFRESH MATERIALIZED VIEW parent_ids; END $$", nil}},
+		{{"DO $$ BEGIN REFRESH MATERIALIZED VIEW parent_ids; PERFORM count(*) FROM parent_ids; END $$", ids}},
+		{
+			{"CREATE MATERIALIZED VIEW second AS SELECT id FROM parent_ids", ids},
+			{"SELECT count(*) FROM second", nil}, // made by the migration
+			{"REFRESH MATERIALIZED VIEW second", ids},
+		},
+		{
+			{"CREATE VIEW ids AS SELECT id FROM parent_ids", nil},
+			{"SELECT count(*) FROM ids", ids},
+			{"SELECT count(*) FROM parent", nil},
+			{"DO $$ BEGIN PERFORM count(*) FROM ids; END $$", ids},
+			{"CREATE INDEX ON parent_ids (id)", ids},
+			{"REINDEX TABLE parent_ids", ids},
+			{"ANALYZE parent_ids", ids},
+			{"ANALYZE", both},
+			// Postgres skips it here, because dry has no data.
+			{"CLUSTER dry USING dry_id", dry},
+			{"ALTER MATERIALIZED VIEW parent_ids RENAME TO renamed", nil},
+			{"SELECT count(*) FROM renamed", ids},
+			{"DROP MATERIALIZED VIEW renamed CASCADE", nil},
+		},
+	} {
+		var statements []string
+		for _, s := range steps {
+			statements, want = append(statements, s.sql), append(want, s.want)
+		}
+		units = append(units, inTx(statements...))
+	}
+
+	for _, unit := range migrate(t, units...).Units {
+		for _, s := range unit.Statements {
+			if !slices.Equal(s.ViewRows, want[0]) {
+				t.Errorf("ViewRows of %q = %q, want %q", s.SQL, s.ViewRows, want[0])
+			}
+			want = want[1:]
+		}
 	}
 }
 

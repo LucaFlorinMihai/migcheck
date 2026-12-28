@@ -49,6 +49,10 @@ type Statement struct {
 	// Targets has one entry for each table that an UPDATE, DELETE or MERGE in the
 	// SQL names: the tables that it may change, which are several only for a view.
 	Targets [][]string
+	// ViewRows are the materialized views whose rows the statement read, indexed,
+	// rebuilt or analyzed, or may have, sorted. The one that a refresh fills is not
+	// among them.
+	ViewRows []string
 	// Blind is the longest that a lock could be held without being seen, which
 	// takes two reads of the locks. It is set only when Unit.Tx is false.
 	Blind time.Duration
@@ -166,7 +170,14 @@ type table struct {
 	view         bool   // or a materialized view
 	materialized bool   // a materialized view
 	filenode     uint32 // as of the last statement; not kept for views
+	scans        int64  // as of the last statement; kept only for materialized views
 }
+
+// scansOf counts the scans of the relation c and its indexes since the database
+// was made, those of the open transaction included.
+const scansOf = `(pg_catalog.pg_stat_get_numscans(c.oid) + pg_catalog.pg_stat_get_xact_numscans(c.oid) + COALESCE((
+		SELECT pg_catalog.sum(pg_catalog.pg_stat_get_numscans(i.indexrelid) + pg_catalog.pg_stat_get_xact_numscans(i.indexrelid))
+		FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid), 0))::bigint`
 
 // snapshot lists the tables and views by oid. Locks are matched against this
 // list and not against the catalog of the moment, so that dropped tables are
@@ -174,7 +185,7 @@ type table struct {
 func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	rows, err := conn.Query(ctx, `
 		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'), c.relkind = 'm',
-			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
+			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0), `+scansOf+`
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
@@ -185,8 +196,9 @@ func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	var oid, filenode uint32
 	var name string
 	var view, materialized bool
-	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode}, func() error {
-		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode}
+	var scans int64
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &materialized, &filenode, &scans}, func() error {
+		tables[oid] = &table{name: name, view: view, materialized: materialized, filenode: filenode, scans: scans}
 		return nil
 	})
 	return tables, err
@@ -275,6 +287,9 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 		for _, name := range o.changed(states, baseline, rowLocked) {
 			s.Locks = append(s.Locks, Lock{Table: name, Mode: RowLocks})
 		}
+		if s.ViewRows, err = o.viewRows(ctx, s); err != nil {
+			return unit, err
+		}
 		unit.Statements = append(unit.Statements, s)
 	}
 
@@ -322,6 +337,9 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 		s.Changed = o.changedRows(states, previous)
 		previous = states
 		if s.Targets, err = o.targets(ctx, sql); err != nil {
+			return unit, err
+		}
+		if s.ViewRows, err = o.viewRows(ctx, s); err != nil {
 			return unit, err
 		}
 		unit.Statements = append(unit.Statements, s)
@@ -379,6 +397,56 @@ func (o *observer) targets(ctx context.Context, sql string) ([][]string, error) 
 		}
 	}
 	return targets, nil
+}
+
+// viewRows returns the ViewRows of s, which has just run and has its Locks. The
+// scans that Postgres counts show what was read or indexed, by whatever
+// statement and whoever locked it first. The rest is told by the SQL: a query
+// may read a view that it only locked here, for lack of matching rows, and
+// Postgres counts no scan for ANALYZE, nor for the rebuild of a view without data.
+func (o *observer) viewRows(ctx context.Context, s Statement) ([]string, error) {
+	names, err := migration.RelationNames(s.SQL)
+	if err != nil {
+		return nil, err
+	}
+	work, err := migration.RowWorkOf(s.SQL)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := o.conn.Query(ctx, `
+		SELECT c.oid, `+scansOf+`, EXISTS (
+			SELECT FROM pg_catalog.unnest($1::text[]) name WHERE pg_catalog.to_regclass(name) = c.oid)
+		FROM pg_catalog.pg_class c WHERE c.relkind = 'm'`, names)
+	if err != nil {
+		return nil, fmt.Errorf("read materialized views: %w", err)
+	}
+	var views []string
+	var oid uint32
+	var scans int64
+	var named bool
+	_, err = pgx.ForEachRow(rows, []any{&oid, &scans, &named}, func() error {
+		t := o.tables[oid]
+		if t == nil { // made by the migration
+			return nil
+		}
+		locked := func(mode string) bool {
+			return slices.ContainsFunc(s.Locks, func(l Lock) bool { return l.Table == t.name && l.Mode == mode })
+		}
+		read := scans > t.scans || work.Query && locked("AccessShareLock")
+		t.scans = scans
+		// Only a refresh takes this lock. It scans the view that it fills to index
+		// it and, if it is concurrent, which RowExclusiveLock shows, to compare.
+		filled := locked("ExclusiveLock") && (!locked("AccessShareLock") || locked("RowExclusiveLock"))
+		if named || work.Every || read && !filled {
+			views = append(views, t.name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read materialized views: %w", err)
+	}
+	slices.Sort(views)
+	return views, nil
 }
 
 // lock returns the Lock for k, which is on a table or view of the snapshot.

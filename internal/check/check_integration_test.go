@@ -188,6 +188,53 @@ func TestLockedViews(t *testing.T) {
 	}
 }
 
+// levelSchema has a materialized view that reads another one. Both have data in
+// the sense of Postgres, although the table is empty.
+const levelSchema = `
+CREATE TABLE orders (id int PRIMARY KEY, amount int NOT NULL);
+CREATE MATERIALIZED VIEW totals AS SELECT id, amount FROM orders;
+CREATE UNIQUE INDEX totals_id ON totals (id);
+CREATE MATERIALIZED VIEW top AS SELECT count(*) FROM totals;
+CREATE VIEW recent AS SELECT id FROM totals;`
+
+func TestRowsOfMaterializedViews(t *testing.T) {
+	const seed = "INSERT INTO orders SELECT g, g FROM generate_series(1, :rows) g; REFRESH MATERIALIZED VIEW totals;"
+	tests := []struct {
+		name, sql, seed string
+		tx              migration.TxMode
+		status          estimate.Status // or "" for an error
+	}{
+		{"refresh from another view", "REFRESH MATERIALIZED VIEW top", "", migration.TxSingle, ""},
+		{"with a seed", "REFRESH MATERIALIZED VIEW top", seed, migration.TxSingle, ""},
+		{"cluster", "CLUSTER totals USING totals_id", "", migration.TxSingle, ""},
+		{"vacuum full", "VACUUM FULL totals", "", migration.TxNone, ""},
+		{"read after a drop", "DROP VIEW recent; CREATE TABLE kept AS SELECT id FROM totals", "", migration.TxSingle, ""},
+		{"read of a recreated view", "DROP VIEW recent; CREATE VIEW recent AS SELECT amount FROM totals; " +
+			"CREATE TABLE kept AS SELECT * FROM recent", "", migration.TxSingle, ""},
+		{"read after a slow lock", "LOCK TABLE orders; SELECT pg_sleep(1.2); SELECT count(*) FROM totals", "",
+			migration.TxSingle, estimate.StatusBlocks},
+		{"read in its own transaction", "DROP VIEW recent; CREATE TABLE kept AS SELECT id FROM totals", "",
+			migration.TxNone, estimate.StatusOK},
+		{"refresh from a table", "REFRESH MATERIALIZED VIEW totals", "", migration.TxSingle, estimate.StatusOK},
+		{"definitions", "ALTER MATERIALIZED VIEW totals RENAME TO sums; CREATE OR REPLACE VIEW recent AS SELECT id FROM sums WHERE id > 5; " +
+			"DROP VIEW recent; CREATE VIEW recent AS SELECT amount FROM sums; DROP MATERIALIZED VIEW top", "", migration.TxSingle, estimate.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Run(context.Background(), Config{
+				Name: "migration.sql", Migration: tt.sql, Schema: levelSchema, Seed: tt.seed,
+				Rows: map[string]int64{"public.orders": 2000}, Tx: tt.tx,
+				MaxBlock: time.Second, PGVersion: "17", SampleLarge: 1000,
+			}, io.Discard)
+			if tt.status == "" {
+				wantError(t, result, err, "works on the rows of public.totals", "no size")
+				return
+			}
+			wantWarnings(t, result, err, tt.status)
+		})
+	}
+}
+
 // ticketSchema has the columns that the filters of the tests need.
 const ticketSchema = `
 CREATE TABLE orders (id int PRIMARY KEY, status int NOT NULL, state text NOT NULL, created_at timestamptz NOT NULL);

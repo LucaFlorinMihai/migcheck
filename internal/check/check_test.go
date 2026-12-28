@@ -117,6 +117,74 @@ func TestShareOfRowsChangedByDO(t *testing.T) {
 	}
 }
 
+// The time of work on the rows of a materialized view is unknown, which matters
+// while a lock that blocks is held.
+func TestCheckViewRows(t *testing.T) {
+	statement := func(sql, table, mode string, views ...string) observe.Statement {
+		s := observe.Statement{SQL: sql, ViewRows: views}
+		if mode != "" {
+			s.Locks = []observe.Lock{{Table: table, Mode: mode, View: table != "public.orders", Materialized: table == "public.totals"}}
+		}
+		return s
+	}
+	tx := func(statements ...observe.Statement) observe.Unit {
+		return observe.Unit{Tx: true, Statements: statements}
+	}
+	outside := func(s observe.Statement) observe.Unit { return observe.Unit{Statements: []observe.Statement{s}} }
+	const totals = "public.totals"
+	drop := statement("DROP VIEW recent", "public.recent", "AccessExclusiveLock")
+	read := statement("CREATE TABLE x AS TABLE totals", totals, "AccessShareLock", totals)
+	tests := []struct {
+		name  string
+		units []observe.Unit
+		sql   string // of the statement in the error, or "" for none
+	}{
+		{"locked by the statement", []observe.Unit{tx(statement("REFRESH MATERIALIZED VIEW top", "public.top", "AccessExclusiveLock", totals))},
+			"REFRESH MATERIALIZED VIEW top"},
+		{"locked by an earlier statement", []observe.Unit{tx(drop, statement("SELECT 1", "", ""), read)}, read.SQL},
+		{"rows locked", []observe.Unit{tx(statement("DELETE FROM orders", "public.orders", observe.RowLocks), read)}, read.SQL},
+		{"locked in a later transaction", []observe.Unit{tx(drop), tx(statement("SELECT 1", "", "")), tx(drop, read)}, read.SQL},
+		{"locked in an earlier transaction", []observe.Unit{tx(drop), tx(read)}, ""},
+		{"locked by an earlier statement outside", []observe.Unit{outside(drop), outside(read)}, ""},
+		{"locked afterwards", []observe.Unit{tx(read, drop)}, ""},
+		{"nothing locked", []observe.Unit{tx(read)}, ""},
+		{"rows not used", []observe.Unit{tx(drop, statement("CREATE VIEW recent AS TABLE totals", totals, "AccessShareLock"))}, ""},
+		{"index", []observe.Unit{tx(statement("CREATE INDEX ON totals (id)", totals, "ShareLock", totals))}, ""},
+		// The lock that stops the readers is on the index.
+		{"rebuilt index", []observe.Unit{tx(statement("REINDEX TABLE totals", totals, "ShareLock", totals))}, "REINDEX TABLE totals"},
+		{"lock missed by the sampler", []observe.Unit{outside(statement("VACUUM FULL totals", "", "", totals))}, "VACUUM FULL totals"},
+	}
+	for _, tt := range tests {
+		run := observe.Run{Units: tt.units}
+		// The runs can differ in what the statement read.
+		other := observe.Run{}
+		for _, unit := range tt.units {
+			unit.Statements = slices.Clone(unit.Statements)
+			for i := range unit.Statements {
+				unit.Statements[i].ViewRows = nil
+			}
+			other.Units = append(other.Units, unit)
+		}
+		result := estimate.Evaluate(estimate.Input{Small: []observe.Run{other}, Large: []observe.Run{run}, MaxBlock: time.Second})
+		if result.Status != estimate.StatusOK {
+			t.Fatalf("%s: status = %s, want OK", tt.name, result.Status)
+		}
+
+		err := checkViewRows(result, []observe.Run{other, run})
+
+		if tt.sql == "" {
+			if err != nil {
+				t.Errorf("%s: error = %v, want none", tt.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), fmt.Sprintf("%q works on the rows of %s ", tt.sql, totals)) ||
+			!strings.Contains(err.Error(), "materialized views have no size here") {
+			t.Errorf("%s: error = %v, want one about %q and %s", tt.name, err, tt.sql, totals)
+		}
+	}
+}
+
 func TestNamesOutsideTx(t *testing.T) {
 	tests := []struct {
 		sql   string

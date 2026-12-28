@@ -113,6 +113,49 @@ func DataChanges(sql string) (tables []string, hidden bool, err error) {
 	return slices.Compact(tables), hidden, nil
 }
 
+// RowWork is what the text of a statement says of how it uses the rows of a
+// relation.
+type RowWork struct {
+	// Query: it reads what it refers to, and does not just define something.
+	Query bool
+	// Every: it is a CLUSTER, VACUUM or ANALYZE that names no relation, so it may
+	// work on any.
+	Every bool
+	// Rebuilds: it rebuilds what it works on, or its indexes, and lets nobody read
+	// that meanwhile.
+	Rebuilds bool
+}
+
+// RowWorkOf returns the RowWork of sql. SQL that is hidden in a function or a DO
+// block does not count.
+func RowWorkOf(sql string) (RowWork, error) {
+	statements, err := split(sql)
+	if err != nil {
+		return RowWork{}, err
+	}
+	var work RowWork
+	for _, s := range statements {
+		switch n := s.node.Node.(type) {
+		case *pg_query.Node_SelectStmt, *pg_query.Node_InsertStmt, *pg_query.Node_UpdateStmt,
+			*pg_query.Node_DeleteStmt, *pg_query.Node_MergeStmt:
+			work.Query = true
+		case *pg_query.Node_CreateTableAsStmt: // also CREATE MATERIALIZED VIEW
+			work.Query = !n.CreateTableAsStmt.GetInto().GetSkipData()
+		case *pg_query.Node_RefreshMatViewStmt:
+			work.Query = !n.RefreshMatViewStmt.SkipData
+		case *pg_query.Node_ClusterStmt:
+			work.Every = n.ClusterStmt.Relation == nil
+			work.Rebuilds = true
+		case *pg_query.Node_VacuumStmt:
+			work.Every = len(n.VacuumStmt.Rels) == 0
+			work.Rebuilds = enables(n.VacuumStmt.Options, "full")
+		case *pg_query.Node_ReindexStmt:
+			work.Rebuilds = !enables(n.ReindexStmt.Params, "concurrently")
+		}
+	}
+	return work, nil
+}
+
 func quote(identifier string) string {
 	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
 }

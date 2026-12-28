@@ -42,6 +42,45 @@ func TestTableNamesInvalidSQL(t *testing.T) {
 	}
 }
 
+func TestRowWorkOf(t *testing.T) {
+	tests := []struct {
+		sql  string
+		want RowWork
+	}{
+		{"SELECT * FROM totals", RowWork{Query: true}},
+		{"INSERT INTO t SELECT * FROM totals", RowWork{Query: true}},
+		{"UPDATE t SET a = b FROM totals", RowWork{Query: true}},
+		{"DELETE FROM t USING totals", RowWork{Query: true}},
+		{"MERGE INTO t USING totals ON true WHEN MATCHED THEN DELETE", RowWork{Query: true}},
+		{"CREATE TABLE t AS SELECT * FROM totals", RowWork{Query: true}},
+		{"CREATE TABLE t AS SELECT * FROM totals WITH NO DATA", RowWork{}},
+		{"CREATE MATERIALIZED VIEW m AS SELECT * FROM totals", RowWork{Query: true}},
+		{"REFRESH MATERIALIZED VIEW m", RowWork{Query: true}},
+		{"REFRESH MATERIALIZED VIEW m WITH NO DATA", RowWork{}},
+		{"CREATE VIEW v AS SELECT * FROM totals", RowWork{}},
+		{"DROP MATERIALIZED VIEW totals", RowWork{}},
+		{"DO $$ BEGIN PERFORM 1 FROM totals; END $$", RowWork{}},
+		{"CREATE INDEX ON totals (id)", RowWork{}},
+		{"CLUSTER totals", RowWork{Rebuilds: true}},
+		{"CLUSTER", RowWork{Every: true, Rebuilds: true}},
+		{"VACUUM FULL totals", RowWork{Rebuilds: true}},
+		{"VACUUM (FULL, ANALYZE)", RowWork{Every: true, Rebuilds: true}},
+		{"VACUUM (FULL off) totals", RowWork{}},
+		{"VACUUM", RowWork{Every: true}},
+		{"ANALYZE", RowWork{Every: true}},
+		{"ANALYZE totals", RowWork{}},
+		{"REINDEX TABLE totals", RowWork{Rebuilds: true}},
+		{"REINDEX SCHEMA public", RowWork{Rebuilds: true}},
+		{"REINDEX (CONCURRENTLY) TABLE totals", RowWork{}},
+	}
+	for _, tt := range tests {
+		got, err := RowWorkOf(tt.sql)
+		if err != nil || got != tt.want {
+			t.Errorf("RowWorkOf(%q) = %+v, %v; want %+v", tt.sql, got, err, tt.want)
+		}
+	}
+}
+
 func TestDataChanges(t *testing.T) {
 	tests := []struct {
 		sql     string

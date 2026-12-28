@@ -186,6 +186,11 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 				Sizes:     sizes,
 				MaxBlock:  cfg.MaxBlock,
 			})
+			if result.Status == estimate.StatusOK {
+				if err := checkViewRows(result, slices.Concat(small.runs, large.runs)); err != nil {
+					return none, err
+				}
+			}
 			// With a seed, what a statement matches is the user's answer.
 			if cfg.Seed == "" {
 				warnings, err := checkChanges(large.runs, large.loaded, cfg, result.Status)
@@ -333,6 +338,38 @@ func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[str
 	}
 	slices.Sort(missing)
 	return slices.Compact(missing)
+}
+
+// checkViewRows returns an error if a statement works on the rows of a
+// materialized view while a lock that blocks is held, by it or by an earlier
+// statement of its transaction. result is the evaluation of runs. Only tables
+// have a production size, so how long that lock is held cannot be estimated.
+func checkViewRows(result estimate.Result, runs []observe.Run) error {
+	reports := result.Statements // of the statements that are left, of all units
+	for u, unit := range runs[0].Units {
+		held := false
+		for i, s := range unit.Statements {
+			held = held && unit.Tx || slices.ContainsFunc(reports[0].Locks, func(l estimate.LockReport) bool {
+				return l.BlocksReads || l.BlocksWrites
+			})
+			reports = reports[1:]
+			work, err := migration.RowWorkOf(s.SQL)
+			if err != nil {
+				return err
+			}
+			// Of a rebuild the lock can be on an index, or be missed by the sampler.
+			if !held && !work.Rebuilds {
+				continue
+			}
+			for _, run := range runs {
+				if views := run.Units[u].Statements[i].ViewRows; len(views) > 0 {
+					return fmt.Errorf("%q works on the rows of %s while a lock that blocks is held: materialized views have "+
+						"no size here, so the time that this takes in production cannot be estimated", s.SQL, strings.Join(views, ", "))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // namesOutsideTx returns the relations named by the statements that run outside

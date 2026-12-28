@@ -316,7 +316,8 @@ func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[str
 	var missing []string
 	for _, run := range runs {
 		used := run.Tables()
-		// A short lock outside a transaction can be missed by the sampler.
+		// A table behind a view goes without a lock if a rule of the view does
+		// something else instead of the change.
 		for _, unit := range run.Units {
 			for _, s := range unit.Statements {
 				used = append(used, slices.Concat(s.Targets...)...)

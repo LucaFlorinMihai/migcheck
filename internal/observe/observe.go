@@ -1,5 +1,5 @@
-// Package observe runs a migration and records which table locks each statement
-// takes, for how long, and which tables it rewrites.
+// Package observe runs a migration and records which locks on tables and views
+// each statement takes, for how long, and which tables it rewrites.
 package observe
 
 import (
@@ -26,9 +26,10 @@ const RowLocks = "RowLocks"
 // caller's context is cancelled.
 const closeTimeout = 5 * time.Second
 
-// Lock is a lock on a table that existed before the migration.
+// Lock is a lock on a table or view that existed before the migration.
 type Lock struct {
-	Table string        // "public.orders"
+	Table string        // "public.orders", which is a view if View is set
+	View  bool          // or a materialized view
 	Mode  string        // pg_locks.mode, or RowLocks
 	Held  time.Duration // set only when Unit.Tx is false
 }
@@ -63,13 +64,16 @@ type Run struct {
 	Units []Unit
 }
 
-// Tables returns every table locked in any mode, sorted.
+// Tables returns every table locked in any mode, sorted. It leaves out the
+// views, which are neither filled nor sized.
 func (r Run) Tables() []string {
 	var tables []string
 	for _, u := range r.Units {
 		for _, s := range u.Statements {
 			for _, l := range s.Locks {
-				tables = append(tables, l.Table)
+				if !l.View {
+					tables = append(tables, l.Table)
+				}
 			}
 		}
 	}
@@ -91,8 +95,8 @@ func (e *MigrationError) Error() string {
 func (e *MigrationError) Unwrap() error { return e.Err }
 
 // Migrate runs units on the database at dsn, all on one connection so that SET
-// keeps its effect, and records what each statement did. Locks on tables that
-// the migration creates are ignored.
+// keeps its effect, and records what each statement did. Locks on tables and
+// views that the migration creates are ignored.
 func Migrate(ctx context.Context, dsn string, units []migration.Unit) (Run, error) {
 	conn, err := connect(ctx, dsn)
 	if err != nil {
@@ -155,29 +159,32 @@ func closeConn(conn *pgx.Conn) {
 	}
 }
 
-// table is a table as it was before the migration, except for filenode.
+// table is a table or view as it was before the migration, except for filenode.
 type table struct {
 	name     string
-	filenode uint32 // as of the last statement
+	view     bool   // or a materialized view
+	filenode uint32 // as of the last statement; not kept for views
 }
 
-// snapshot lists the tables by oid. Locks are matched against this list and not
-// against the catalog of the moment, so that dropped tables are still seen and
-// new ones are ignored.
+// snapshot lists the tables and views by oid. Locks are matched against this
+// list and not against the catalog of the moment, so that dropped tables are
+// still seen and new ones are ignored.
 func snapshot(ctx context.Context, conn *pgx.Conn) (map[uint32]*table, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT c.oid, n.nspname || '.' || c.relname, COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
+		SELECT c.oid, n.nspname || '.' || c.relname, c.relkind IN ('v', 'm'),
+			COALESCE(pg_catalog.pg_relation_filenode(c.oid), 0)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
+		WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')`)
 	if err != nil {
 		return nil, err
 	}
 	tables := map[uint32]*table{}
 	var oid, filenode uint32
 	var name string
-	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &filenode}, func() error {
-		tables[oid] = &table{name: name, filenode: filenode}
+	var view bool
+	_, err = pgx.ForEachRow(rows, []any{&oid, &name, &view, &filenode}, func() error {
+		tables[oid] = &table{name: name, view: view, filenode: filenode}
 		return nil
 	})
 	return tables, err
@@ -206,7 +213,7 @@ func readLocks(ctx context.Context, conn *pgx.Conn, pid uint32) ([]lockKey, erro
 type observer struct {
 	conn    *pgx.Conn // runs the migration
 	monitor *pgx.Conn
-	tables  map[uint32]*table
+	tables  map[uint32]*table // and views, by oid
 }
 
 // inTransaction runs statements in one transaction. A failed transaction is
@@ -250,7 +257,7 @@ func (o *observer) inTransaction(ctx context.Context, statements []string) (Unit
 		for _, k := range held {
 			if !seen[k] {
 				seen[k] = true
-				s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode})
+				s.Locks = append(s.Locks, o.lock(k))
 			}
 		}
 		states, err := o.readTables(ctx)
@@ -301,7 +308,9 @@ func (o *observer) outsideTransaction(ctx context.Context, statements []string) 
 
 		s := Statement{SQL: sql, Duration: duration, Blind: blind}
 		for _, k := range o.tracked(slices.Collect(maps.Keys(held))) {
-			s.Locks = append(s.Locks, Lock{Table: o.tables[k.table].name, Mode: k.mode, Held: held[k]})
+			l := o.lock(k)
+			l.Held = held[k]
+			s.Locks = append(s.Locks, l)
 		}
 		states, err := o.readTables(ctx)
 		if err != nil {
@@ -357,8 +366,8 @@ func (o *observer) targets(ctx context.Context, sql string) ([][]string, error) 
 		}
 		var tables []string
 		for _, oid := range oids {
-			// Not a table that the migration made.
-			if t := o.tables[oid]; t != nil {
+			// Not a table that the migration made, nor the view itself.
+			if t := o.tables[oid]; t != nil && !t.view {
 				tables = append(tables, t.name)
 			}
 		}
@@ -370,8 +379,14 @@ func (o *observer) targets(ctx context.Context, sql string) ([][]string, error) 
 	return targets, nil
 }
 
-// tracked returns the locks that are on tables of the snapshot, sorted by table
-// name and mode.
+// lock returns the Lock for k, which is on a table or view of the snapshot.
+func (o *observer) lock(k lockKey) Lock {
+	t := o.tables[k.table]
+	return Lock{Table: t.name, View: t.view, Mode: k.mode}
+}
+
+// tracked returns the locks that are on tables and views of the snapshot, sorted
+// by name and mode.
 func (o *observer) tracked(locks []lockKey) []lockKey {
 	locks = slices.DeleteFunc(locks, func(k lockKey) bool { return o.tables[k.table] == nil })
 	slices.SortFunc(locks, func(a, b lockKey) int {

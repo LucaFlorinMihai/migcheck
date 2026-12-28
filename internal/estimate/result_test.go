@@ -12,11 +12,16 @@ import (
 const (
 	orders    = "public.orders"
 	customers = "public.customers"
+	totals    = "public.totals" // a view
 )
 
 var big = SampleSizes(50_000_000, 1_000_000)
 
 func lock(table, mode string) observe.Lock { return observe.Lock{Table: table, Mode: mode} }
+
+func viewLock(view, mode string) observe.Lock {
+	return observe.Lock{Table: view, Mode: mode, View: true}
+}
 
 func stmt(sql string, duration time.Duration, locks ...observe.Lock) observe.Statement {
 	return observe.Statement{SQL: sql, Duration: duration, Locks: locks}
@@ -56,6 +61,75 @@ func TestLockHeldUntilCommit(t *testing.T) {
 	}
 	if r.Migration != "m.sql" || r.MaxBlock != time.Second || len(r.Warnings) != 0 {
 		t.Errorf("result = %+v", r)
+	}
+}
+
+func TestBlocks(t *testing.T) {
+	tests := []struct {
+		mode                  string
+		reads, writes         bool // of a table
+		viewReads, viewWrites bool
+	}{
+		{"AccessShareLock", false, false, false, false},
+		{"RowShareLock", false, false, false, false},
+		{"RowExclusiveLock", false, false, false, false},
+		{"ShareUpdateExclusiveLock", false, false, false, false},
+		{"ShareLock", false, true, false, false},
+		{"ShareRowExclusiveLock", false, true, false, false},
+		{"ExclusiveLock", false, true, false, false},
+		{"AccessExclusiveLock", true, true, true, true},
+		{observe.RowLocks, false, true, false, false},
+	}
+	for _, tt := range tests {
+		if reads, writes := blocks(lock(orders, tt.mode)); reads != tt.reads || writes != tt.writes {
+			t.Errorf("%s on a table: blocks = %t, %t; want %t, %t", tt.mode, reads, writes, tt.reads, tt.writes)
+		}
+		if reads, writes := blocks(viewLock(totals, tt.mode)); reads != tt.viewReads || writes != tt.viewWrites {
+			t.Errorf("%s on a view: blocks = %t, %t; want %t, %t", tt.mode, reads, writes, tt.viewReads, tt.viewWrites)
+		}
+	}
+}
+
+// The locks are the ones that Postgres takes for each statement.
+func TestRefreshOfView(t *testing.T) {
+	refresh := func(sql string, tx bool, modes ...string) Result {
+		migration := func(d time.Duration) []observe.Run {
+			locks := []observe.Lock{lock(orders, "AccessShareLock")}
+			for _, mode := range modes {
+				l := viewLock(totals, mode)
+				if !tx {
+					l.Held = d
+				}
+				locks = append(locks, l)
+			}
+			return runs(tx, stmt(sql, d, locks...))
+		}
+		return evaluate(migration(400*time.Millisecond), migration(1600*time.Millisecond), map[string]Sizes{orders: big})
+	}
+	for _, tx := range []bool{true, false} {
+		r := refresh("REFRESH MATERIALIZED VIEW totals", tx, "AccessExclusiveLock", "ExclusiveLock", "ShareLock")
+		if r.Status != StatusBlocks || r.Statements[0].SizeTable != orders || len(r.Warnings) != 0 {
+			t.Errorf("refresh, tx %t: result = %+v, want BLOCKS scaled by orders", tx, r)
+		}
+		r = refresh("REFRESH MATERIALIZED VIEW CONCURRENTLY totals", tx, "ExclusiveLock", "RowExclusiveLock")
+		if r.Status != StatusOK || r.Statements[0].SizeTable != orders || len(r.Warnings) != 0 {
+			t.Errorf("concurrent refresh, tx %t: result = %+v, want OK scaled by orders", tx, r)
+		}
+	}
+}
+
+// A view has no size, so it neither scales an estimate nor lacks one.
+func TestLockedViewHasNoSize(t *testing.T) {
+	m := runs(true,
+		stmt("DROP VIEW recent", time.Millisecond, viewLock("public.recent", "AccessExclusiveLock")),
+		stmt("CREATE VIEW recent AS SELECT 1", time.Millisecond))
+	r := evaluate(m, m, map[string]Sizes{"public.recent": big})
+
+	if r.Status != StatusOK || len(r.Warnings) != 0 || r.Statements[0].SizeTable != "" || r.Statements[1].SizeTable != "" {
+		t.Errorf("result = %+v, want OK without a size or a warning", r)
+	}
+	if l := r.Statements[0].Locks[0]; l.Table != "public.recent" || !l.BlocksReads || !l.BlocksWrites {
+		t.Errorf("lock = %+v, want recent blocked", l)
 	}
 }
 
@@ -292,13 +366,15 @@ func TestAddLoadWithoutQueries(t *testing.T) {
 func TestAddLoadWarns(t *testing.T) {
 	const warning = "queries were delayed although no lock was held long enough to explain it"
 	ms := time.Millisecond
-	alter := func(mode string, tx bool, first, second time.Duration) Result {
-		l := observe.Lock{Table: orders, Mode: mode}
+	locked := func(l observe.Lock, tx bool, first, second time.Duration) Result {
 		if !tx {
 			l.Held = first
 		}
 		m := runs(tx, stmt("ALTER TABLE orders ADD c int", first, l), stmt("SELECT 1", second))
 		return evaluate(m, m, map[string]Sizes{orders: SampleSizes(1000, 1000)})
+	}
+	alter := func(mode string, tx bool, first, second time.Duration) Result {
+		return locked(lock(orders, mode), tx, first, second)
 	}
 	tests := []struct {
 		name    string
@@ -314,6 +390,9 @@ func TestAddLoadWarns(t *testing.T) {
 		{"long lock that blocks nothing", alter("ShareUpdateExclusiveLock", true, 500*ms, 0), 500, true},
 		{"sampled short lock", alter("AccessExclusiveLock", false, 99*ms, 500*ms), 500, true},
 		{"sampled long lock", alter("AccessExclusiveLock", false, 100*ms, 0), 500, false},
+		// The traffic does not use views.
+		{"long lock on a view", locked(viewLock(totals, "AccessExclusiveLock"), true, 500*ms, 0), 500, true},
+		{"sampled long lock on a view", locked(viewLock(totals, "AccessExclusiveLock"), false, 500*ms, 0), 500, true},
 		{"blocks", alter("AccessExclusiveLock", true, 2*time.Second, 0), 500, false},
 	}
 	for _, tt := range tests {

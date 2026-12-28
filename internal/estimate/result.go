@@ -25,9 +25,11 @@ const (
 // lock must be held to explain such a delay.
 const DelayedAfter = 100 * time.Millisecond
 
-// LockReport is how long a lock on a table is expected to last in production.
+// LockReport is how long a lock on a table or view is expected to last in
+// production.
 type LockReport struct {
 	Table, Mode               string
+	View                      bool // Table is a view or a materialized view
 	BlocksReads, BlocksWrites bool
 	Estimate                  time.Duration
 }
@@ -67,8 +69,9 @@ type Result struct {
 	FailedCode string // SQLSTATE
 	Error      string
 	Hint       string // what to try about Error, if anything
-	// longestBlock is the longest that a lock which blocks reads or writes was
-	// held at the large volume, as measured.
+	// longestBlock is the longest that a lock which blocks reads or writes of a
+	// table was held at the large volume, as measured. Views do not count,
+	// because the traffic does not use them.
 	longestBlock time.Duration
 }
 
@@ -173,7 +176,7 @@ func Relocks(unit observe.Unit) []Relock {
 	for _, s := range unit.Statements {
 		var locked []string
 		for _, l := range s.Locks {
-			if _, writes := blocks(l.Mode); !writes || l.Mode == observe.RowLocks {
+			if _, writes := blocks(l); !writes || l.Mode == observe.RowLocks {
 				continue
 			}
 			locked = append(locked, l.Table)
@@ -198,9 +201,10 @@ func Relocks(unit observe.Unit) []Relock {
 
 // evaluateUnit reports on the statements of unit u, each on its own. It adds to
 // locked the tables that they lock, and to unsized those of them that have no
-// size. Outside a transaction, longestBlock is the longest that a lock which
-// blocks was seen at the large volume, and worst the longest that one can be held
-// in production.
+// size. Views have none of their own. Outside a transaction, longestBlock is the
+// longest that a lock which blocks a table was seen at the large volume, and
+// worst the longest that one which blocks a table or view can be held in
+// production.
 func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []StatementReport,
 	longestBlock, worst time.Duration) {
 	unit := in.Large[0].Units[u]
@@ -209,10 +213,13 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		all := slices.Concat(small, large)
 
 		var newly, rewritten []string
-		modes := map[observe.Lock]bool{} // table and mode only
+		modes := map[observe.Lock]bool{} // without the time held
 		for _, s := range all {
 			for _, l := range s.Locks {
-				modes[observe.Lock{Table: l.Table, Mode: l.Mode}] = true
+				modes[observe.Lock{Table: l.Table, View: l.View, Mode: l.Mode}] = true
+				if l.View {
+					continue
+				}
 				newly = append(newly, l.Table)
 				locked[l.Table] = true
 				if _, ok := in.Sizes[l.Table]; !ok {
@@ -241,14 +248,16 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 		report.worst = max(report.Estimate, worstCase(slices.Min(durations(large)), report.Sizes))
 
 		for _, key := range slices.SortedFunc(maps.Keys(modes), compareLocks) {
-			l := LockReport{Table: key.Table, Mode: key.Mode}
-			l.BlocksReads, l.BlocksWrites = blocks(key.Mode)
+			l := LockReport{Table: key.Table, View: key.View, Mode: key.Mode}
+			l.BlocksReads, l.BlocksWrites = blocks(key)
 			// In a transaction the estimate comes from holdUntilCommit.
 			if !unit.Tx {
 				held := Fit(report.Sizes.Small, report.Sizes.Large, heldTimes(small, key), heldTimes(large, key))
 				l.Estimate = held.At(report.Sizes.Prod)
 				if l.BlocksReads || l.BlocksWrites {
-					longestBlock = max(longestBlock, median(heldTimes(large, key)))
+					if !l.View {
+						longestBlock = max(longestBlock, median(heldTimes(large, key)))
+					}
 					atLarge := slices.Min(heldAtMost(large, key))
 					worst = max(worst, l.Estimate, worstCase(atLarge, report.Sizes))
 				}
@@ -262,8 +271,9 @@ func evaluateUnit(in Input, u int, locked, unsized map[string]bool) (reports []S
 
 // holdUntilCommit sets the estimate of each lock of a transaction to the time
 // from its statement to the last one. Of the locks which block, it returns the
-// longest of those times as measured at the large volume, and the longest that
-// one can be held in production: the worst cases of the same statements.
+// longest of those times as measured at the large volume, for a table, and the
+// longest that one can be held in production, for a table or view: the worst
+// cases of the same statements.
 func holdUntilCommit(reports []StatementReport) (longestBlock, worst time.Duration) {
 	var rest, measured, atWorst time.Duration
 	for i := len(reports) - 1; i >= 0; i-- {
@@ -273,7 +283,9 @@ func holdUntilCommit(reports []StatementReport) (longestBlock, worst time.Durati
 		for j, l := range reports[i].Locks {
 			reports[i].Locks[j].Estimate = rest
 			if l.BlocksReads || l.BlocksWrites {
-				longestBlock = max(longestBlock, measured)
+				if !l.View {
+					longestBlock = max(longestBlock, measured)
+				}
 				worst = max(worst, atWorst)
 			}
 		}
@@ -382,9 +394,15 @@ func compareLocks(a, b observe.Lock) int {
 	return cmp.Or(strings.Compare(a.Table, b.Table), strings.Compare(a.Mode, b.Mode))
 }
 
-// blocks says whether a lock of this mode makes reads and writes wait.
-func blocks(mode string) (reads, writes bool) {
-	switch mode {
+// blocks says whether l makes reads and writes wait. For a view only the lock
+// that stops its readers counts: a refresh also takes modes that stop the writes
+// of a table, and nothing else writes to a materialized view. So a lock that
+// stops only the writes through a plain view, as of CREATE TRIGGER, is left out.
+func blocks(l observe.Lock) (reads, writes bool) {
+	if l.View && l.Mode != "AccessExclusiveLock" {
+		return false, false
+	}
+	switch l.Mode {
 	case "AccessExclusiveLock":
 		return true, true
 	case "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", observe.RowLocks:

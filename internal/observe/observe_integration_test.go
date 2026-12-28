@@ -32,6 +32,9 @@ CREATE TABLE parent (id int PRIMARY KEY);
 CREATE TABLE child (parent int REFERENCES parent ON DELETE CASCADE);
 INSERT INTO parent VALUES (1);
 INSERT INTO child VALUES (1);
+CREATE VIEW parents AS SELECT id FROM parent;
+CREATE MATERIALIZED VIEW parent_ids AS SELECT id FROM parent;
+CREATE UNIQUE INDEX ON parent_ids (id);
 `
 
 var (
@@ -188,6 +191,45 @@ func TestTables(t *testing.T) {
 
 	if got, want := run.Tables(), []string{"public.other", "public.t"}; !slices.Equal(got, want) {
 		t.Errorf("Tables() = %q, want %q", got, want)
+	}
+}
+
+// Queries can use a view as they use a table, but it is not one that can be
+// filled or that has a size.
+func TestViews(t *testing.T) {
+	run := migrate(t,
+		inTx("CREATE OR REPLACE VIEW parents AS SELECT id FROM parent WHERE id > 0"),
+		inTx("REFRESH MATERIALIZED VIEW parent_ids"),
+		inTx("DROP MATERIALIZED VIEW parent_ids", "CREATE MATERIALIZED VIEW parent_ids AS SELECT id FROM parent"),
+	)
+
+	for i, want := range []string{"public.parents", "public.parent_ids", "public.parent_ids"} {
+		s := run.Units[i].Statements[0]
+		wantLock(t, s, want+" AccessExclusiveLock")
+		for _, l := range s.Locks {
+			if l.View != (l.Table != "public.parent") {
+				t.Errorf("%q: View of %+v is wrong", s.SQL, l)
+			}
+		}
+		if len(s.Rewritten) != 0 {
+			t.Errorf("%q: Rewritten = %q, want none", s.SQL, s.Rewritten)
+		}
+	}
+	// The new view of that name is not the old one.
+	wantLocks(t, run.Units[2].Statements[1], "public.parent AccessShareLock")
+	if got, want := run.Tables(), []string{"public.parent"}; !slices.Equal(got, want) {
+		t.Errorf("Tables() = %q, want %q", got, want)
+	}
+}
+
+// A concurrent refresh lets the readers of the view in.
+func TestRefreshConcurrently(t *testing.T) {
+	run := migrate(t, inTx("REFRESH MATERIALIZED VIEW CONCURRENTLY parent_ids"))
+
+	s := run.Units[0].Statements[0]
+	wantLock(t, s, "public.parent_ids ExclusiveLock")
+	if got := locks(s); slices.Contains(got, "public.parent_ids AccessExclusiveLock") {
+		t.Errorf("locks of %q = %q, want none that blocks reads", s.SQL, got)
 	}
 }
 
@@ -549,13 +591,14 @@ func TestTargets(t *testing.T) {
 		"UPDATE v SET id = id",
 		"CREATE TABLE made (id int)",
 		"DELETE FROM made",
+		"UPDATE parents SET id = id",
 	))
 
 	var got [][][]string
 	for _, s := range run.Units[0].Statements {
 		got = append(got, s.Targets)
 	}
-	want := [][][]string{nil, {{"public.t"}}, nil, {{"public.parent"}}, nil, nil}
+	want := [][][]string{nil, {{"public.t"}}, nil, {{"public.parent"}}, nil, nil, {{"public.parent"}}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("Targets = %v, want %v", got, want)
 	}

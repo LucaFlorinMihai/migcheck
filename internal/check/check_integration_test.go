@@ -134,6 +134,60 @@ func TestTableLockedOnlyWithData(t *testing.T) {
 	}
 }
 
+// viewSchema has a view and a materialized view, the way pg_dump writes them.
+const viewSchema = `
+CREATE TABLE orders (id int PRIMARY KEY, customer_id int NOT NULL, amount numeric(10,2) NOT NULL);
+CREATE VIEW recent AS SELECT id, amount FROM orders;
+CREATE MATERIALIZED VIEW totals AS SELECT customer_id, sum(amount) AS total FROM orders GROUP BY 1 WITH NO DATA;`
+
+// Nothing locks the tables against anyone here, only the views. They are not
+// tables that could be filled, counted or sent queries.
+func TestLockedViews(t *testing.T) {
+	tests := []struct {
+		name, sql, view   string
+		prod, sampleLarge int64
+		status            estimate.Status
+	}{
+		{"refresh", "REFRESH MATERIALIZED VIEW totals", "public.totals", 500_000_000, 100_000, estimate.StatusBlocks},
+		{"recreate", "DROP MATERIALIZED VIEW totals; CREATE MATERIALIZED VIEW totals AS " +
+			"SELECT customer_id, max(amount) AS highest FROM orders GROUP BY 1", "public.totals", 500_000_000, 100_000, estimate.StatusBlocks},
+		// Near the volume, so that noise does not turn the verdict.
+		{"replace", "CREATE OR REPLACE VIEW recent AS SELECT id, amount FROM orders WHERE id > 5", "public.recent",
+			2000, 1000, estimate.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Run(context.Background(), Config{
+				Name: "migration.sql", Migration: tt.sql, Schema: viewSchema,
+				Rows: map[string]int64{"public.orders": tt.prod}, Tx: migration.TxSingle,
+				MaxBlock: time.Second, PGVersion: "17", SampleLarge: tt.sampleLarge,
+			}, io.Discard)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			logResult(t, result)
+
+			if result.Status != tt.status {
+				t.Errorf("status = %s, want %s", result.Status, tt.status)
+			}
+			if !slices.ContainsFunc(result.Statements[0].Locks, func(l estimate.LockReport) bool {
+				return l.Table == tt.view && l.BlocksReads && l.BlocksWrites
+			}) {
+				t.Errorf("locks = %+v, want one that blocks %s", result.Statements[0].Locks, tt.view)
+			}
+			if last := result.Statements[len(result.Statements)-1]; last.SizeTable != "public.orders" {
+				t.Errorf("statement = %+v, want it scaled by public.orders", last)
+			}
+			if load := result.Load; load == nil || load.Rows != tt.sampleLarge || load.Failed != 0 {
+				t.Errorf("Load = %+v, want the queries of orders alone", load)
+			}
+			if slices.ContainsFunc(result.Warnings, func(w string) bool { return strings.Contains(w, "public.") }) {
+				t.Errorf("warnings = %q, want none about a table", result.Warnings)
+			}
+		})
+	}
+}
+
 // ticketSchema has the columns that the filters of the tests need.
 const ticketSchema = `
 CREATE TABLE orders (id int PRIMARY KEY, status int NOT NULL, state text NOT NULL, created_at timestamptz NOT NULL);

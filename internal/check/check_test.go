@@ -1,6 +1,7 @@
 package check
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -156,6 +157,55 @@ func TestGeneratedRows(t *testing.T) {
 	wantLarge := map[string]int64{"public.customers": 1_000_000, "public.regions": 40, "public.empty": 0, "public.orders": 1_000_000}
 	if !maps.Equal(small, wantSmall) || !maps.Equal(large, wantLarge) {
 		t.Errorf("generatedRows = %v, %v; want %v, %v", small, large, wantSmall, wantLarge)
+	}
+}
+
+// A migration that only lacks what the throwaway server cannot have, or that
+// only the measuring breaks, says nothing about production.
+func TestFailedOrNotMeasured(t *testing.T) {
+	tests := []struct {
+		name, code, message string
+		tx                  migration.TxMode
+		want                string // in the error, or "" for FAILS
+	}{
+		{"role", "42704", `role "reporting" does not exist`, migration.TxSingle,
+			`add CREATE ROLE "reporting"; to the end of the --schema file`},
+		{"SET ROLE", "22023", `role "reporting" does not exist`, migration.TxSingle, `add CREATE ROLE "reporting";`},
+		{"role with quotes", "42704", `role "My "odd" role" does not exist`, migration.TxNone,
+			`add CREATE ROLE "My ""odd"" role";`},
+		{"extension", "0A000", `extension "vector" is not available`, migration.TxSingle,
+			`the postgres image does not have the extension "vector"`},
+		{"view without data", "0A000", "CONCURRENTLY cannot be used when the materialized view is not populated",
+			migration.TxSingle, "a schema dump has no data"},
+		{"database", "3D000", `database "shop" does not exist`, migration.TxSingle, "the database has another name here"},
+		{"REINDEX DATABASE", "0A000", "can only reindex the currently open database", migration.TxNone,
+			"the database has another name here"},
+		{"COMMIT inside a statement", "2D000", "invalid transaction termination", migration.TxNone,
+			"a DO block or procedure with its own COMMIT cannot be measured"},
+
+		{"COMMIT inside a transaction", "2D000", "invalid transaction termination", migration.TxSingle, ""},
+		{"other missing extension", "42704", `extension "vector" does not exist`, migration.TxSingle, ""},
+		{"type", "42704", `type "mood" does not exist`, migration.TxSingle, ""},
+		{"value", "22023", "0 is outside the valid range for parameter \"port\" (1 .. 65535)", migration.TxSingle, ""},
+		{"column of a view", "0A000", "cannot alter type of a column used by a view or rule", migration.TxSingle, ""},
+		{"view without a unique index", "55000", `cannot refresh materialized view "public.totals" concurrently`,
+			migration.TxSingle, ""},
+		{"message of the migration", "P0001", `role "reporting" does not exist`, migration.TxSingle, ""},
+	}
+	for _, tt := range tests {
+		failure := &observe.MigrationError{SQL: "SELECT 1", Err: &pgconn.PgError{Severity: "ERROR", Code: tt.code, Message: tt.message}}
+
+		result, err := failed(Config{Tx: tt.tx}, fmt.Errorf("run: %w", failure))
+
+		switch {
+		case tt.want == "":
+			if err != nil || result.Status != estimate.StatusFails || result.FailedCode != tt.code {
+				t.Errorf("%s: result = %+v, error = %v; want FAILS", tt.name, result, err)
+			}
+		case err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), tt.message) ||
+			!strings.Contains(err.Error(), "statement: SELECT 1"):
+			t.Errorf("%s: result = %+v, error = %v; want an error with %q, the message and the statement", tt.name, result, err, tt.want)
+		}
 	}
 }
 

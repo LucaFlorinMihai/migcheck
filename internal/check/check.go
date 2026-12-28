@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -503,11 +504,15 @@ func pause(ctx context.Context, d time.Duration) error {
 }
 
 // failed turns the error of a measurement into a result if the migration caused
-// it, and returns it as it is otherwise.
+// it and production would have it too. Otherwise nothing was measured, and it
+// returns an error.
 func failed(cfg Config, err error) (estimate.Result, error) {
 	var failure *observe.MigrationError
 	if !errors.As(err, &failure) {
 		return estimate.Result{}, err
+	}
+	if reason := onlyHere(cfg, failure); reason != "" {
+		return estimate.Result{}, fmt.Errorf("%s\n%w", reason, failure)
 	}
 	result := estimate.Result{
 		Migration: cfg.Name,
@@ -529,6 +534,46 @@ func failed(cfg Config, err error) (estimate.Result, error) {
 		result.Hint = deadlockHint
 	}
 	return result, nil
+}
+
+var (
+	missingRole      = regexp.MustCompile(`^role "(.+)" does not exist$`)
+	missingExtension = regexp.MustCompile(`^extension "(.+)" is not available$`)
+	missingDatabase  = regexp.MustCompile(`^database ".+" does not exist$`)
+)
+
+// onlyHere returns why a migration that failed here can work in production, and
+// what to do about it, or "" if it would fail there too. The causes are how it
+// is run and what a schema dump does not carry. The messages are compared,
+// because their SQLSTATEs cover much more.
+func onlyHere(cfg Config, failure *observe.MigrationError) string {
+	var err *pgconn.PgError
+	if !errors.As(failure, &err) {
+		return ""
+	}
+	role := missingRole.FindStringSubmatch(err.Message)
+	extension := missingExtension.FindStringSubmatch(err.Message)
+	switch {
+	// invalid_transaction_termination: observe wraps the statement in a
+	// transaction, which --tx none does not say of production.
+	case err.Code == "2D000" && cfg.Tx == migration.TxNone:
+		return "a DO block or procedure with its own COMMIT cannot be measured: check the statement inside it on its own"
+	// undefined_object, or invalid_parameter_value from SET ROLE.
+	case role != nil && (err.Code == "42704" || err.Code == "22023"):
+		return fmt.Sprintf(`the throwaway server has no role "%s": add CREATE ROLE %s; to the end of the --schema file`,
+			role[1], pgx.Identifier{role[1]}.Sanitize())
+	case extension != nil && err.Code == "0A000": // feature_not_supported
+		return fmt.Sprintf(`the postgres image does not have the extension "%s", so this migration cannot be measured`,
+			extension[1])
+	case err.Code == "0A000" && err.Message == "CONCURRENTLY cannot be used when the materialized view is not populated":
+		return "a schema dump has no data, so the materialized view is not populated here: " +
+			"add a REFRESH MATERIALIZED VIEW of it to the end of the --schema file"
+	case err.Code == "0A000" && err.Message == "can only reindex the currently open database",
+		err.Code == "3D000" && missingDatabase.MatchString(err.Message): // invalid_catalog_name
+		return "the database has another name here, so a statement that names yours cannot be measured: " +
+			"check the migration without it"
+	}
+	return ""
 }
 
 // deadlockedTraffic returns the result of a run whose migration succeeded only

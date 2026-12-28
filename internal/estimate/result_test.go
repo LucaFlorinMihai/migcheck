@@ -342,3 +342,64 @@ func TestAddLoadLooksAtTheMeasuredTime(t *testing.T) {
 		t.Errorf("warnings = %q, want one", r.Warnings)
 	}
 }
+
+// A transaction that changes rows and then locks their table can deadlock with
+// the queries that change them.
+func TestChangedThenLockedWarning(t *testing.T) {
+	const (
+		ofOrders    = "public.orders is changed and then locked in the same transaction: queries that change the same rows can deadlock with it"
+		ofCustomers = "public.customers is changed and then locked in the same transaction: queries that change the same rows can deadlock with it"
+	)
+	ms := time.Millisecond
+	update := func(table string) observe.Statement {
+		return stmt("UPDATE", ms, lock(table, "RowExclusiveLock"), lock(table, observe.RowLocks))
+	}
+	alter := func(table string) observe.Statement {
+		return stmt("ALTER", ms, lock(table, "AccessExclusiveLock"))
+	}
+	apart := []observe.Run{{Units: []observe.Unit{
+		{Statements: []observe.Statement{update(orders)}},
+		{Statements: []observe.Statement{alter(orders)}},
+	}}}
+	tests := []struct {
+		name     string
+		runs     []observe.Run
+		warnings []string
+	}{
+		{"update then alter", runs(true, update(orders), alter(orders)), []string{ofOrders}},
+		{"update then index", runs(true, update(orders), stmt("CREATE INDEX", ms, lock(orders, "ShareLock"))),
+			[]string{ofOrders}},
+		{"update then read", runs(true, update(orders), stmt("SELECT", ms, lock(orders, "AccessShareLock"))), nil},
+		{"alter, update, alter", runs(true, stmt("LOCK", ms, lock(orders, "ShareLock")), update(orders), alter(orders)), nil},
+		{"another table", runs(true, update(orders), alter(customers)), nil},
+		{"two transactions", append(apart, apart...), nil},
+		{"outside a transaction", runs(false, update(orders), alter(orders)), nil},
+		{"two tables", runs(true, update(orders), update(customers), alter(orders), alter(customers)),
+			[]string{ofCustomers, ofOrders}},
+	}
+	for _, tt := range tests {
+		r := evaluate(tt.runs, tt.runs, map[string]Sizes{orders: big, customers: big})
+
+		if !slices.Equal(r.Warnings, tt.warnings) {
+			t.Errorf("%s: warnings = %q, want %q", tt.name, r.Warnings, tt.warnings)
+		}
+	}
+}
+
+// The runs can differ in what they report, so every one counts.
+func TestChangedThenLockedInOneRun(t *testing.T) {
+	plain := runs(true, stmt("UPDATE", time.Millisecond), stmt("ALTER", time.Millisecond))
+	one := runs(true,
+		stmt("UPDATE", time.Millisecond, lock(orders, observe.RowLocks)),
+		stmt("ALTER", time.Millisecond, lock(orders, "AccessExclusiveLock")))
+	for name, volumes := range map[string][2][]observe.Run{
+		"small": {append(slices.Clone(plain), one[0]), plain},
+		"large": {plain, append(slices.Clone(plain), one[0])},
+	} {
+		r := evaluate(volumes[0], volumes[1], map[string]Sizes{orders: big})
+
+		if len(r.Warnings) != 1 {
+			t.Errorf("%s: warnings = %q, want one", name, r.Warnings)
+		}
+	}
+}

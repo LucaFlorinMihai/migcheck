@@ -34,6 +34,10 @@ const (
 	trialDB = "trial"
 	runDB   = "run"
 
+	deadlockCode = "40P01" // the SQLSTATE deadlock_detected
+	deadlockHint = "queries that change the same rows can deadlock with this migration: " +
+		"change the data in a separate transaction"
+
 	dumpAdvice = "dump the schema with pg_dump --schema-only --no-owner --no-privileges"
 )
 
@@ -161,6 +165,9 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 							"pass --seed with SQL that fills the tables\n%w", err)
 					}
 					return failed(cfg, err)
+				}
+				if result, deadlocked := deadlockedTraffic(cfg, run, stats); deadlocked {
+					return result, nil
 				}
 				v.runs = append(v.runs, run)
 				v.skipped = skipped
@@ -517,10 +524,34 @@ func failed(cfg Config, err error) (estimate.Result, error) {
 	// 25001 is active_sql_transaction: the statement refuses to run in one.
 	case result.FailedCode == "25001" && cfg.Tx == migration.TxSingle:
 		result.Hint = "try --tx none"
-	// 40P01 is deadlock_detected, with the queries of the traffic.
-	case result.FailedCode == "40P01":
-		result.Hint = "queries that change the same rows can deadlock with this migration: " +
-			"change the data in a separate transaction"
+	// With the queries of the traffic.
+	case result.FailedCode == deadlockCode:
+		result.Hint = deadlockHint
 	}
 	return result, nil
+}
+
+// deadlockedTraffic returns the result of a run whose migration succeeded only
+// because Postgres broke a deadlock by cancelling a query of the traffic, and
+// whether there was such a deadlock. Which side is cancelled is chance, so the
+// migration fails either way.
+func deadlockedTraffic(cfg Config, run observe.Run, stats load.Stats) (estimate.Result, bool) {
+	if stats.Deadlocks == 0 {
+		return estimate.Result{}, false
+	}
+	result := estimate.Result{
+		Migration:  cfg.Name,
+		Status:     estimate.StatusFails,
+		MaxBlock:   cfg.MaxBlock,
+		FailedCode: deadlockCode,
+		Error:      "deadlock detected: Postgres cancelled a query that changes the same rows",
+		Hint:       deadlockHint,
+	}
+	for _, unit := range run.Units {
+		if relocks := estimate.Relocks(unit); len(relocks) > 0 {
+			result.FailedSQL = relocks[0].SQL
+			break
+		}
+	}
+	return result, true
 }

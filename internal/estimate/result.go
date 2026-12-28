@@ -116,6 +116,20 @@ func Evaluate(in Input) Result {
 		result.Warnings = append(result.Warnings,
 			fmt.Sprintf("no production size for table %s, so no estimate is scaled by it", table))
 	}
+	// Whether a deadlock happens is chance, so the pattern is reported. The runs
+	// can differ in what they saw.
+	relocked := map[string]bool{}
+	for _, run := range slices.Concat(in.Small, in.Large) {
+		for _, unit := range run.Units {
+			for _, r := range Relocks(unit) {
+				relocked[r.Table] = true
+			}
+		}
+	}
+	for _, table := range slices.Sorted(maps.Keys(relocked)) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("%s is changed and then locked in the same transaction: "+
+			"queries that change the same rows can deadlock with it", table))
+	}
 	for _, s := range result.Statements {
 		for _, l := range s.Locks {
 			if (l.BlocksReads || l.BlocksWrites) && l.Estimate > in.MaxBlock {
@@ -124,6 +138,49 @@ func Evaluate(in Input) Result {
 		}
 	}
 	return result
+}
+
+// Relock is a table that a transaction changes and then locks.
+type Relock struct {
+	Table string
+	SQL   string // the statement that takes the lock
+}
+
+// Relocks returns the tables whose rows unit changes and that a later statement
+// locks against writes, if no such lock was held before the change. A query that
+// changes one of those rows waits for the transaction while it holds its own
+// lock on the table, which the transaction then waits for.
+func Relocks(unit observe.Unit) []Relock {
+	if !unit.Tx {
+		return nil
+	}
+	var relocks []Relock
+	changed := map[string]bool{} // by an earlier statement, while writes were let in
+	guarded := map[string]bool{} // locked against writes by an earlier statement
+	for _, s := range unit.Statements {
+		var locked []string
+		for _, l := range s.Locks {
+			if _, writes := blocks(l.Mode); !writes || l.Mode == observe.RowLocks {
+				continue
+			}
+			locked = append(locked, l.Table)
+			if changed[l.Table] {
+				relocks = append(relocks, Relock{Table: l.Table, SQL: s.SQL})
+				delete(changed, l.Table) // each table once
+				guarded[l.Table] = true
+			}
+		}
+		for _, l := range s.Locks {
+			if l.Mode == observe.RowLocks && !guarded[l.Table] {
+				changed[l.Table] = true
+			}
+		}
+		// Only now: the order of the locks within a statement is not known.
+		for _, table := range locked {
+			guarded[table] = true
+		}
+	}
+	return relocks
 }
 
 // evaluateUnit reports on the statements of unit u, each on its own. It adds to

@@ -355,3 +355,18 @@ func TestFailsUnderLoad(t *testing.T) {
 		t.Errorf("status = %s, Load = %+v; want FAILS without a load", result.Status, result.Load)
 	}
 }
+
+// Postgres breaks the deadlock of this migration and the traffic on either side.
+// Whichever it is, and if none occurs, the report says that it can.
+func TestDeadlockWithTrafficIsNotSilent(t *testing.T) {
+	result, err := runShop(t, "UPDATE customers SET email = lower(email); ALTER TABLE customers ADD COLUMN x int;",
+		migration.TxSingle, 1000, map[string]int64{"public.orders": 1000, "public.customers": 1000})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	const warning = "public.customers is changed and then locked in the same transaction: " +
+		"queries that change the same rows can deadlock with it"
+	if result.Status != estimate.StatusFails && !slices.Contains(result.Warnings, warning) {
+		t.Errorf("status = %s, warnings = %q; want FAILS or the warning", result.Status, result.Warnings)
+	}
+}

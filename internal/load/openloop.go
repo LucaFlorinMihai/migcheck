@@ -4,8 +4,11 @@ package load
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"migcheck/internal/estimate"
 )
@@ -16,8 +19,12 @@ const (
 	MaxConns     = 50
 )
 
+// deadlockCode is the SQLSTATE deadlock_detected.
+const deadlockCode = "40P01"
+
 // Stats counts the queries of a load. A query can be both delayed and failed.
-type Stats struct{ Total, Delayed, Failed int }
+// Deadlocks are the failed ones that Postgres cancelled to break a deadlock.
+type Stats struct{ Total, Delayed, Failed, Deadlocks int }
 
 // OpenLoop calls q rate times a second until stop is closed or ctx is done, and
 // returns when every call has. A call starts on schedule whether or not the
@@ -51,6 +58,10 @@ func OpenLoop(ctx context.Context, stop <-chan struct{}, rate int, delayedAfter 
 				}
 				if err != nil {
 					stats.Failed++
+				}
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == deadlockCode {
+					stats.Deadlocks++
 				}
 			})
 			continue

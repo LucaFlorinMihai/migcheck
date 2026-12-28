@@ -3,8 +3,11 @@ package load
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // run calls OpenLoop for d with q.
@@ -81,5 +84,22 @@ func TestOpenLoopEndsWithContext(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("OpenLoop did not return after the context ended")
+	}
+}
+
+// A query that Postgres cancels to break a deadlock is counted apart too.
+func TestOpenLoopCountsDeadlocks(t *testing.T) {
+	for code, deadlock := range map[string]bool{"40P01": true, "23505": false} {
+		stats := run(100*time.Millisecond, func(context.Context) error {
+			return fmt.Errorf("exec: %w", &pgconn.PgError{Code: code})
+		})
+
+		want := Stats{Total: stats.Total, Failed: stats.Total, Delayed: stats.Delayed}
+		if deadlock {
+			want.Deadlocks = stats.Total
+		}
+		if stats.Total == 0 || stats != want {
+			t.Errorf("SQLSTATE %s: stats = %+v, want %+v", code, stats, want)
+		}
 	}
 }

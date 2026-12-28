@@ -2,13 +2,16 @@ package check
 
 import (
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"migcheck/internal/estimate"
+	"migcheck/internal/load"
 	"migcheck/internal/migration"
 	"migcheck/internal/observe"
 	"migcheck/internal/seed"
@@ -163,5 +166,34 @@ func TestDeadlockHint(t *testing.T) {
 	const hint = "queries that change the same rows can deadlock with this migration: change the data in a separate transaction"
 	if got != nil || result.Status != estimate.StatusFails || result.Hint != hint {
 		t.Errorf("status = %s, hint = %q, error = %v; want FAILS with the hint", result.Status, result.Hint, got)
+	}
+}
+
+// Postgres may break a deadlock by cancelling a query of the traffic, and then
+// the migration succeeds.
+func TestDeadlockedTraffic(t *testing.T) {
+	const alter = "ALTER TABLE orders ADD c int"
+	run := observe.Run{Units: []observe.Unit{{Tx: true, Statements: []observe.Statement{
+		{SQL: "UPDATE orders SET id = id", Locks: []observe.Lock{{Table: "public.orders", Mode: observe.RowLocks}}},
+		{SQL: alter, Locks: []observe.Lock{{Table: "public.orders", Mode: "AccessExclusiveLock"}}},
+	}}}}
+	cfg := Config{Name: "m.sql", MaxBlock: time.Second}
+
+	result, deadlocked := deadlockedTraffic(cfg, run, load.Stats{Total: 10, Failed: 1, Deadlocks: 1})
+
+	want := estimate.Result{
+		Migration: "m.sql", Status: estimate.StatusFails, MaxBlock: time.Second,
+		FailedSQL: alter, FailedCode: "40P01", Hint: deadlockHint,
+		Error: "deadlock detected: Postgres cancelled a query that changes the same rows",
+	}
+	if !deadlocked || !reflect.DeepEqual(result, want) {
+		t.Errorf("result = %+v, %t; want %+v", result, deadlocked, want)
+	}
+	// A deadlock with no statement to blame is a failure all the same.
+	if result, deadlocked := deadlockedTraffic(cfg, observe.Run{}, load.Stats{Deadlocks: 1}); !deadlocked || result.FailedSQL != "" {
+		t.Errorf("result = %+v, %t; want FAILS without a statement", result, deadlocked)
+	}
+	if result, deadlocked := deadlockedTraffic(cfg, run, load.Stats{Total: 10, Failed: 1}); deadlocked {
+		t.Errorf("result = %+v without a deadlock, want none", result)
 	}
 }

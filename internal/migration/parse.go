@@ -227,7 +227,15 @@ func refusedInTx(node *pg_query.Node) bool {
 		return n.IndexStmt.Concurrent
 	case *pg_query.Node_DropStmt:
 		return n.DropStmt.Concurrent
+	case *pg_query.Node_ClusterStmt:
+		return n.ClusterStmt.Relation == nil // every table clustered before
 	case *pg_query.Node_ReindexStmt:
+		switch n.ReindexStmt.Kind {
+		case pg_query.ReindexObjectType_REINDEX_OBJECT_SCHEMA,
+			pg_query.ReindexObjectType_REINDEX_OBJECT_DATABASE,
+			pg_query.ReindexObjectType_REINDEX_OBJECT_SYSTEM:
+			return true
+		}
 		return slices.ContainsFunc(n.ReindexStmt.Params, enablesConcurrently)
 	case *pg_query.Node_AlterTableStmt:
 		return slices.ContainsFunc(n.AlterTableStmt.Cmds, func(cmd *pg_query.Node) bool {

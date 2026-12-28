@@ -124,6 +124,8 @@ func TestNamesOutsideTx(t *testing.T) {
 	}{
 		{"VACUUM FULL", nil, true},
 		{"REINDEX SCHEMA CONCURRENTLY public", nil, true},
+		{"REINDEX SCHEMA public", nil, true},
+		{"CLUSTER", nil, true},
 		{"VACUUM FULL orders", []string{"orders"}, false},
 		{"VACUUM FULL orders; VACUUM", []string{"orders"}, true},
 		{"ALTER TABLE orders ADD c int", nil, false},

@@ -89,6 +89,17 @@ func checkChanges(runs []observe.Run, held map[string]int64, cfg Config, status 
 			report.FormatRows(rows), report.FormatRows(held[table]), table)
 	}
 	const assumption = "; the estimate assumes production matches the same share"
+	// judge applies the rule for a statement that changed rows of table.
+	judge := func(sql, table string, rows int64) error {
+		switch {
+		case rows >= held[table]: // all of them
+		case rows*10 < held[table] && large(table) && status == estimate.StatusOK:
+			return fmt.Errorf("%q %s, too few to measure it: %s", sql, share(rows, table), advice)
+		default:
+			warn(share(rows, table) + assumption)
+		}
+		return nil
+	}
 
 	for u, unit := range runs[0].Units {
 		for i, s := range unit.Statements {
@@ -106,7 +117,9 @@ func checkChanges(runs []observe.Run, held map[string]int64, cfg Config, status 
 			if hidden {
 				// The block does not say which tables it means to change.
 				for _, table := range slices.Sorted(maps.Keys(changed)) {
-					warn(share(changed[table], table) + assumption)
+					if err := judge(s.SQL, table, changed[table]); err != nil {
+						return nil, err
+					}
 				}
 				if len(changed) == 0 {
 					if status == estimate.StatusOK && slices.ContainsFunc(slices.Collect(maps.Keys(held)), large) {
@@ -122,12 +135,8 @@ func checkChanges(runs []observe.Run, held map[string]int64, cfg Config, status 
 				table := slices.MaxFunc(target, func(a, b string) int {
 					return cmp.Or(cmp.Compare(changed[a], changed[b]), cmp.Compare(held[a], held[b]))
 				})
-				switch rows := changed[table]; {
-				case rows >= held[table]: // all of them
-				case rows*10 < held[table] && large(table) && status == estimate.StatusOK:
-					return nil, fmt.Errorf("%q %s, too few to measure it: %s", s.SQL, share(rows, table), advice)
-				default:
-					warn(share(rows, table) + assumption)
+				if err := judge(s.SQL, table, changed[table]); err != nil {
+					return nil, err
 				}
 			}
 		}

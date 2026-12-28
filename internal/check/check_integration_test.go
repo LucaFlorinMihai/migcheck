@@ -220,6 +220,12 @@ func TestTooFewRowsChanged(t *testing.T) {
 	}
 }
 
+// One matching row in a DO block is as little as in a plain UPDATE.
+func TestTooFewRowsChangedByDO(t *testing.T) {
+	result, err := runGenerated(t, "DO $$ BEGIN UPDATE orders SET status = 2 WHERE status = 1; END $$", migration.TxSingle, nil)
+	wantError(t, result, err, "changed 1 of 1k generated rows in public.orders", "--seed")
+}
+
 // A verdict that it blocks stands: more matching rows could only take longer.
 func TestTooFewRowsChangedButBlocks(t *testing.T) {
 	const slow = "LOCK TABLE orders; SELECT pg_sleep(1.2); "
@@ -252,8 +258,8 @@ func TestSomeRowsChanged(t *testing.T) {
 		// About a tenth of the dates are after this.
 		{"date filter", "UPDATE orders SET state = 'x' WHERE created_at > '2024-12-01'",
 			[]string{"of 1k generated rows in public.orders; the estimate assumes production matches the same share"}},
-		{"DO", "DO $$ BEGIN UPDATE orders SET state = 'x' WHERE id <= 5; END $$",
-			[]string{"changed 5 of 1k generated rows in public.orders"}},
+		{"DO", "DO $$ BEGIN UPDATE orders SET state = 'x' WHERE id <= 500; END $$",
+			[]string{"changed 500 of 1k generated rows in public.orders"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

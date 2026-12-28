@@ -3,6 +3,7 @@ package check
 import (
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"migcheck/internal/estimate"
@@ -60,6 +61,53 @@ func TestUnsized(t *testing.T) {
 	}
 	if got := unsized([]observe.Run{run("public.orders")}, sizes, schema); len(got) != 0 {
 		t.Errorf("unsized = %q, want none", got)
+	}
+
+	// A statement may name a table that no run saw locked.
+	target := run()
+	target.Units[0].Statements[0].Targets = [][]string{{"public.items", "public.orders"}, {"public.made"}}
+	if got, want := unsized([]observe.Run{target}, sizes, schema), []string{"public.items"}; !slices.Equal(got, want) {
+		t.Errorf("unsized = %q, want %q", got, want)
+	}
+}
+
+// The tables that a DO block changed follow the rule of a plain UPDATE.
+func TestShareOfRowsChangedByDO(t *testing.T) {
+	const sql = "DO $$ BEGIN UPDATE orders SET status = 2 WHERE status = 1; END $$"
+	held := map[string]int64{"public.customers": 1000, "public.orders": 1000}
+	big := map[string]int64{"public.orders": 2000, "public.customers": 2000}
+	tests := []struct {
+		name      string
+		changed   map[string]int64
+		prod      map[string]int64
+		status    estimate.Status
+		warnings  int
+		wantError string
+	}{
+		{"one row", map[string]int64{"public.orders": 1}, big, estimate.StatusOK, 0, "changed 1 of 1k generated rows in public.orders"},
+		{"one table of two", map[string]int64{"public.customers": 1000, "public.orders": 99}, big, estimate.StatusOK,
+			0, "changed 99 of 1k generated rows in public.orders"},
+		{"a tenth", map[string]int64{"public.orders": 100}, big, estimate.StatusOK, 1, ""},
+		{"all", map[string]int64{"public.orders": 1000}, big, estimate.StatusOK, 0, ""},
+		{"one row, blocks", map[string]int64{"public.orders": 1}, big, estimate.StatusBlocks, 1, ""},
+		{"one row, small in production", map[string]int64{"public.orders": 1},
+			map[string]int64{"public.orders": 1000, "public.customers": 1000}, estimate.StatusOK, 1, ""},
+	}
+	for _, tt := range tests {
+		runs := []observe.Run{{Units: []observe.Unit{{Tx: true, Statements: []observe.Statement{
+			{SQL: sql, Changed: tt.changed},
+		}}}}}
+
+		warnings, err := checkChanges(runs, held, Config{Rows: tt.prod, SampleLarge: 1000}, tt.status)
+
+		switch {
+		case tt.wantError != "":
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) || !strings.Contains(err.Error(), "--seed") {
+				t.Errorf("%s: warnings = %q, error = %v; want an error with %q", tt.name, warnings, err, tt.wantError)
+			}
+		case err != nil || len(warnings) != tt.warnings:
+			t.Errorf("%s: warnings = %q, error = %v; want %d warnings", tt.name, warnings, err, tt.warnings)
+		}
 	}
 }
 

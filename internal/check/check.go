@@ -184,7 +184,7 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (estimate.Result, 
 			}
 			return result, nil
 		}
-		say("the migration also locks %s: measuring again", strings.Join(missed, ", "))
+		say("the migration also uses %s: measuring again", strings.Join(missed, ", "))
 		touched = append(touched, missed...)
 		for _, v := range []*volume{small, large} {
 			if err := server.DropDB(ctx, v.name); err != nil {
@@ -279,12 +279,19 @@ func wellSampled(small, large, prod, sampleLarge int64) bool {
 	return large >= (min(prod, sampleLarge)+9)/10 && small <= large/2
 }
 
-// unsized returns the tables of the schema that the runs lock and that have no
-// size, sorted.
+// unsized returns the tables of the schema that the runs lock or that their
+// statements name to change, and that have no size, sorted.
 func unsized(runs []observe.Run, sizes map[string]estimate.Sizes, tables map[string]string) []string {
 	var missing []string
 	for _, run := range runs {
-		for _, table := range run.Tables() {
+		used := run.Tables()
+		// A short lock outside a transaction can be missed by the sampler.
+		for _, unit := range run.Units {
+			for _, s := range unit.Statements {
+				used = append(used, slices.Concat(s.Targets...)...)
+			}
+		}
+		for _, table := range used {
 			_, sized := sizes[table]
 			// Not a table that the seed made.
 			if _, known := tables[table]; known && !sized {

@@ -162,7 +162,8 @@ jobs:
             orders=50000000
 ```
 
-<!-- demo PR: link to the pull request of the demo repository -->
+See it on a [demo pull request](https://github.com/LucaFlorinMihai/migcheck-demo/pull/1): one migration is fine, the other would
+block the table.
 
 | Input | Meaning |
 |---|---|

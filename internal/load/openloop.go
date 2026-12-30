@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
 )
 
 const (

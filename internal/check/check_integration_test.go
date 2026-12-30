@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/migration"
-	"migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
 )
 
 // runShop checks sql against the shop fixture with volumes of at most

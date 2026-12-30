@@ -45,7 +45,7 @@ verdict was BLOCKS every time. See [how accurate it is](#how-accurate-is-it).
 You need Go 1.26 or newer and a running Docker.
 
 ```bash
-git clone https://github.com/OWNER/migcheck
+git clone https://github.com/LucaFlorinMihai/migcheck
 cd migcheck
 go build ./cmd/migcheck
 ```
@@ -154,7 +154,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: OWNER/migcheck@main
+      - uses: LucaFlorinMihai/migcheck@main
         with:
           migrations: db/migrations/*.sql
           schema: db/schema.sql

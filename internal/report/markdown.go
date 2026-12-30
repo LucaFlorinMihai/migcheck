@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
 )
 
 // renderMarkdown renders r as a pull request comment. The author of the pull

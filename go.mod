@@ -1,4 +1,4 @@
-module migcheck
+module github.com/LucaFlorinMihai/migcheck
 
 go 1.26.0
 

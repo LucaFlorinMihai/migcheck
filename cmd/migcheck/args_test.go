@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
 )
 
 const (

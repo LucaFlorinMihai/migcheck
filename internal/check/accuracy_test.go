@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
 )
 
 // TestAccuracy prints a table of the estimate for 10 million orders, made from

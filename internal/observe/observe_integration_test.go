@@ -17,8 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"migcheck/internal/migration"
-	"migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
 )
 
 const template = "base"

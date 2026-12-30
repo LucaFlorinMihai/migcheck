@@ -14,9 +14,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
-	"migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
 )
 
 const (

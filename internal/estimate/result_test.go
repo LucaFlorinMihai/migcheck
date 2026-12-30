@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
 )
 
 const (

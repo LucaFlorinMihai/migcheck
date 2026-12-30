@@ -20,10 +20,10 @@ import (
 	"syscall"
 	"time"
 
-	"migcheck/internal/check"
-	"migcheck/internal/estimate"
-	"migcheck/internal/migration"
-	"migcheck/internal/report"
+	"github.com/LucaFlorinMihai/migcheck/internal/check"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/report"
 )
 
 const (

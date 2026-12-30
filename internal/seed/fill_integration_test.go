@@ -15,7 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
 )
 
 const n = 1000 // rows of each table, unless a test says otherwise

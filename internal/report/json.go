@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
 )
 
 // The JSON report has its own types, so that its field names do not change with

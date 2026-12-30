@@ -11,11 +11,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/load"
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
-	"migcheck/internal/seed"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/load"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/seed"
 )
 
 func TestWellSampled(t *testing.T) {

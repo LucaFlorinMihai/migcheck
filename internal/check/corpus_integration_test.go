@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
 )
 
 // growth says what a corpus test expects of how the duration of a statement

@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
 )
 
 // RowLocks is the Lock.Mode that says that rows of the table were updated or

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
 )
 
 // Status is the verdict on a migration.

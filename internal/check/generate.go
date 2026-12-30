@@ -12,12 +12,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
-	"migcheck/internal/pg"
-	"migcheck/internal/report"
-	"migcheck/internal/seed"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/report"
+	"github.com/LucaFlorinMihai/migcheck/internal/seed"
 )
 
 // generatedRows returns the rows to generate in each of tables at the two

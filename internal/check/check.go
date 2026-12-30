@@ -17,12 +17,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/load"
-	"migcheck/internal/migration"
-	"migcheck/internal/observe"
-	"migcheck/internal/pg"
-	"migcheck/internal/seed"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/load"
+	"github.com/LucaFlorinMihai/migcheck/internal/migration"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/pg"
+	"github.com/LucaFlorinMihai/migcheck/internal/seed"
 )
 
 const (

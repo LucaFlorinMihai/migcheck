@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"migcheck/internal/estimate"
-	"migcheck/internal/observe"
+	"github.com/LucaFlorinMihai/migcheck/internal/estimate"
+	"github.com/LucaFlorinMihai/migcheck/internal/observe"
 )
 
 const (
